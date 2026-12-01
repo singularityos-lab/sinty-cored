@@ -1,0 +1,255 @@
+package sinty.core
+
+import gofiles
+import std.bytes
+import std.collections
+import std.fs
+import std.text
+import texts
+
+// Two links joined back to back, each passing what it sends to the
+// other, and what the last messages asked of each side.
+struct linkedPair {
+    a own PasteLink
+    b own PasteLink
+    atA own collections.Queue<own PasteEvent>
+    atB own collections.Queue<own PasteEvent>
+
+    // Passes messages both ways until neither side has one to send.
+    fn settle(&self) void {
+        var moved = true
+        while moved {
+            moved = false
+            match self.a.NextMessage() {
+                Some(out): {
+                    self.atB.Enqueue(self.b.Receive(out.Kind, out.Data, 0))
+                    moved = true
+                }
+                None: {}
+            }
+            match self.b.NextMessage() {
+                Some(out): {
+                    self.atA.Enqueue(self.a.Receive(out.Kind, out.Data, 0))
+                    moved = true
+                }
+                None: {}
+            }
+        }
+    }
+}
+
+fn linkedLinks(name String) own linkedPair {
+    const root = scratchDir(name)
+    own linkedPair {
+        a = NewPasteLink(root + "/a", NoCarryOwner())
+        b = NewPasteLink(root + "/b", NoCarryOwner())
+        atA = collections.NewQueue<own PasteEvent>()
+        atB = collections.NewQueue<own PasteEvent>()
+    }
+}
+
+fn applied(&events collections.Queue<own PasteEvent>) own PasteEvent {
+    while events.Len() > 0 {
+        const next = events.Dequeue()
+        match next {
+            Some(found): {
+                if isApply(found.Kind) return found
+            }
+            None: {}
+        }
+    }
+    panic("nothing was put on the clipboard")
+}
+
+fn isApply(kind PasteKind) bool {
+    match kind {
+        Apply: true
+        _: false
+    }
+}
+
+test "text crosses to the other clipboard" {
+    var pair = linkedLinks("paste-text")
+    var items = NoClipItems()
+    items.Add(ClipText(), bytes.FromText("hello"))
+    pair.a.Offer(&items) else reason {
+        panic(reason)
+    }
+    pair.settle()
+    var event = applied(&pair.atB)
+    expect(event.Items.Len() == 1 && event.Provider == 0)
+    match event.Items.Find("UTF8_STRING") {
+        Some(found): expect(texts.Lossy(found) == "hello")
+        None: panic("no text")
+    }
+}
+
+test "a copied file is fetched when it is pasted" {
+    var pair = linkedLinks("paste-file")
+    const source = scratchDir("paste-file-source") + "/notes.txt"
+    gofiles.WriteFileMode(source, bytes.FromText("carried"), 420) else reason {
+        panic(reason)
+    }
+    const uri = CarryFileURI(source)
+    var items = NoClipItems()
+    items.Add(ClipGnomeCopied(), bytes.FromText("copy\n" + uri))
+    items.Add(ClipURIList(), bytes.FromText(uri + "\r\n"))
+    pair.a.Offer(&items) else reason {
+        panic(reason)
+    }
+    pair.settle()
+    var event = applied(&pair.atB)
+    expect(event.Items.Len() == 2 && event.Provider > 0)
+    const list = match event.Items.Find(ClipURIList()) {
+        Some(found): found
+        None: panic("no list")
+    }
+    const copied = match event.Items.Find(ClipGnomeCopied()) {
+        Some(found): found
+        None: panic("no copied")
+    }
+    match pair.b.Provide(event.Provider, ClipURIList(), list, 7, 0) {
+        Some(found): panic("a file was pasted before it arrived")
+        None: {}
+    }
+    match pair.b.Provide(event.Provider, ClipGnomeCopied(), copied, 8, 0) {
+        Some(found): panic("a file was pasted before it arrived")
+        None: {}
+    }
+    match pair.b.Provide(event.Provider, ClipText(), bytes.FromText("plain"), 9, 0) {
+        Some(found): expect(texts.Lossy(found) == "plain")
+        None: panic("text waited for files")
+    }
+    pair.settle()
+    var waiting = collections.NewQueue<own PasteEvent>()
+    while pair.atB.Len() > 0 {
+        match pair.atB.Dequeue() {
+            Some(found): waiting.Enqueue($found)
+            None: {}
+        }
+    }
+    var again = collections.NewQueue<own PasteEvent>()
+    while waiting.Len() > 0 {
+        match waiting.Dequeue() {
+            Some(found): {
+                if found.Ready.Len() > 0 {
+                    again.Enqueue($found)
+                }
+            }
+            None: {}
+        }
+    }
+    expect(again.Len() == 1)
+    var both = match again.Dequeue() {
+        Some(found): found
+        None: panic("nothing became ready")
+    }
+    var pastedList = ""
+    var pastedCopied = ""
+    while both.Ready.Len() > 0 {
+        match both.Ready.Dequeue() {
+            Some(ready): {
+                if ready.Token == 7 {
+                    pastedList = texts.Lossy(ready.Data)
+                }
+                if ready.Token == 8 {
+                    pastedCopied = texts.Lossy(ready.Data)
+                }
+            }
+            None: {}
+        }
+    }
+    const trimmed = texts.TrimSpace(pastedList)
+    const local = match CarryLocalPath(trimmed) {
+        Some(found): found
+        None: panic("pasted " + pastedList)
+    }
+    expect(local != source)
+    const content = fs.ReadTextSync(local, 1024) else {
+        panic("missing")
+    }
+    expect(content == "carried")
+    expect(pastedCopied == "copy\n" + CarryFileURI(local))
+    match pair.b.Provide(event.Provider, ClipURIList(), list, 10, 0) {
+        Some(found): expect(texts.Lossy(found) == CarryFileURI(local) + "\r\n")
+        None: panic("a fetched file was fetched again")
+    }
+    expect(pair.b.Problems.Len() == 0)
+}
+
+test "only offered files are served" {
+    var pair = linkedLinks("paste-secret")
+    const secret = scratchDir("paste-secret-source") + "/secret"
+    gofiles.WriteFileMode(secret, bytes.FromText("no"), 384) else reason {
+        panic(reason)
+    }
+    const id = pair.b.Fetch(CarryFileURI(secret), 0) else reason {
+        panic(reason)
+    }
+    pair.settle()
+    var found = false
+    while pair.atB.Len() > 0 {
+        match pair.atB.Dequeue() {
+            Some(event): {
+                var listed = event
+                while listed.Fetched.Len() > 0 {
+                    match listed.Fetched.Dequeue() {
+                        Some(done): {
+                            expect(done.Id == id && done.Failed)
+                            expect(done.Failure == "the other device did not offer that file")
+                            found = true
+                        }
+                        None: {}
+                    }
+                }
+            }
+            None: {}
+        }
+    }
+    expect(found)
+}
+
+test "drags cross with their outcome" {
+    var pair = linkedLinks("paste-drag")
+    var items = NoClipItems()
+    items.Add(ClipText(), bytes.FromText("dragged"))
+    pair.a.OfferDrag(&items) else reason {
+        panic(reason)
+    }
+    pair.b.DragDone(true)
+    pair.b.LeaveDrag()
+    pair.settle()
+    var kinds = ""
+    while pair.atB.Len() > 0 {
+        match pair.atB.Dequeue() {
+            Some(event): {
+                kinds += pasteKindName(event.Kind) + " "
+            }
+            None: {}
+        }
+    }
+    while pair.atA.Len() > 0 {
+        match pair.atA.Dequeue() {
+            Some(event): {
+                kinds += pasteKindName(event.Kind)
+                if event.Dropped {
+                    kinds += "!"
+                }
+                kinds += " "
+            }
+            None: {}
+        }
+    }
+    expect(kinds == "drag done! leave ")
+}
+
+fn pasteKindName(kind PasteKind) String {
+    match kind {
+        Nothing: "nothing"
+        Apply: "apply"
+        Drag: "drag"
+        DragBack: "back"
+        DragDone: "done"
+        DragLeave: "leave"
+    }
+}

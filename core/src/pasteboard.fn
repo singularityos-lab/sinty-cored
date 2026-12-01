@@ -1,0 +1,477 @@
+package sinty.core
+
+import gofiles
+import std.bytes
+import std.collections
+import std.format
+import std.fs
+import std.text
+import texts
+
+// What a message from the other side asks of this one.
+enum PasteKind {
+    // Nothing for the caller to do.
+    Nothing
+    // Put `Items` on the clipboard, provided by `Provider`.
+    Apply
+    // The other side started dragging `Items` onto this one.
+    Drag
+    // A drag this side started came back as `Items`.
+    DragBack
+    // A drag ended, dropped or not.
+    DragDone
+    // A drag left this side.
+    DragLeave
+}
+
+// A paste that waited for files and is ready now.
+struct PasteReady {
+    // Holds the token the paste was asked with.
+    Token u64
+    // Holds what to paste.
+    Data own bytes.Bytes
+}
+
+// A file fetched on its own, outside any paste.
+struct PasteFetched {
+    // Holds the id the fetch was started with.
+    Id u32
+    // Holds the path of what arrived.
+    Path String
+    // Tells whether it failed.
+    Failed bool
+    // Holds why.
+    Failure String
+}
+
+// What came of a message from the other side.
+struct PasteEvent {
+    // Holds what the caller should do.
+    Kind PasteKind
+    // Holds the items to put on the clipboard or drag.
+    Items own ClipItems
+    // Holds the provider of the items, or 0 when they carry no files.
+    Provider u64
+    // Tells whether a drag that ended was dropped.
+    Dropped bool
+    // Holds the pastes the message made ready.
+    Ready own collections.Queue<PasteReady>
+    // Holds the fetches outside pastes that ended.
+    Fetched own collections.Queue<PasteFetched>
+}
+
+fn pasteEvent(kind PasteKind) own PasteEvent {
+    own PasteEvent {
+        Kind = kind
+        Items = NoClipItems()
+        Provider = 0
+        Dropped = false
+        Ready = collections.NewQueue<PasteReady>()
+        Fetched = collections.NewQueue<PasteFetched>()
+    }
+}
+
+struct pasteWaiting {
+    token u64
+    mime String
+    data own bytes.Bytes
+}
+
+// The files behind items on the clipboard: fetched the first time a
+// local program pastes their addresses, then pasted as local addresses.
+struct pasteProvider {
+    id u64
+    uris texts.List
+    mapping ClipMapping
+    started bool
+    done bool
+    fetching u64
+    waiting own collections.Queue<own pasteWaiting>
+}
+
+struct pasteFetch {
+    request u32
+    provider u64
+    uri String
+}
+
+// Carries the clipboard, files and drags between two sides of a session.
+struct PasteLink {
+    server own CarryServer
+    fetcher own CarryFetcher
+    received texts.List
+    providers own collections.Queue<own pasteProvider>
+    fetches own collections.Queue<pasteFetch>
+    nextProvider u64
+    outbox own collections.Queue<own StreamOut>
+    // Holds what went wrong while fetching, to be logged.
+    Problems texts.List
+
+    fn send(&self, kind u64, data bytes.Bytes) void {
+        self.outbox.Enqueue(own StreamOut { Kind = kind Data = copiedBytes(data) })
+    }
+
+    // Returns the next message to send to the other side.
+    fn NextMessage(&self) Option<own StreamOut> {
+        const queued = self.outbox.Dequeue()
+        match queued {
+            Some(found): {
+                return .Some(found)
+            }
+            None: {}
+        }
+        match self.server.NextPart() {
+            Some(part): .Some(own StreamOut { Kind = StreamFileData() Data = part })
+            None: .None
+        }
+    }
+
+    fn offerAs(&self, kind u64, &items ClipItems) Result<void, String> {
+        self.server.Allow(ClipFileURIs(&items))
+        const encoded = EncodeClip(&items) else reason {
+            return .Err(reason)
+        }
+        self.send(kind, encoded)
+        .Ok
+    }
+
+    // Offers what is on this clipboard to the other side.
+    fn Offer(&self, &items ClipItems) Result<void, String> {
+        if items.Len() == 0 return .Ok
+        self.offerAs(StreamClip(), &items)
+    }
+
+    // Starts dragging items onto the other side.
+    fn OfferDrag(&self, &items ClipItems) Result<void, String> {
+        self.offerAs(StreamDrag(), &items)
+    }
+
+    // Gives a drag back to the side it came from.
+    fn GiveBack(&self, &items ClipItems) Result<void, String> {
+        self.offerAs(StreamDragBack(), &items)
+    }
+
+    // Says that a drag from the other side was dropped or not.
+    fn DragDone(&self, dropped bool) void {
+        var outcome = "00"
+        if dropped {
+            outcome = "01"
+        }
+        const data = texts.FromHex(outcome) else {
+            return
+        }
+        self.send(StreamDragDone(), data)
+    }
+
+    // Says that a drag left this side.
+    fn LeaveDrag(&self) void {
+        self.send(StreamDragLeave(), bytes.FromText(""))
+    }
+
+    // Lets the other side fetch these addresses.
+    fn Allow(&self, uris texts.List) void {
+        self.server.Allow(uris)
+    }
+
+    // Fetches an address on its own; how it ended comes in a later event.
+    fn Fetch(&self, uri String, now i64) Result<u32, String> {
+        const request = self.fetcher.Start(uri, now) else reason {
+            return .Err(reason)
+        }
+        self.fetches.Enqueue(pasteFetch { request = request.Id provider = 0 uri = text.Copy(uri) })
+        self.send(StreamFileAsk(), request.Message)
+        .Ok(request.Id)
+    }
+
+    // Takes a message from the other side.
+    fn Receive(&self, kind u64, data bytes.Bytes, now i64) own PasteEvent {
+        if kind == StreamClip() {
+            const items = DecodeClip(data) else {
+                return pasteEvent(.Nothing)
+            }
+            self.clearReceived()
+            return self.withItems(.Apply, $items)
+        }
+        if kind == StreamFileAsk() {
+            self.server.Serve(data)
+            return pasteEvent(.Nothing)
+        }
+        if kind == StreamFileData() {
+            var out = pasteEvent(.Nothing)
+            match self.fetcher.Deliver(data, now) {
+                Some(done): self.ended(done, &out)
+                None: {}
+            }
+            return out
+        }
+        if kind == StreamDrag() || kind == StreamDragBack() {
+            const items = DecodeClip(data) else {
+                return pasteEvent(.Nothing)
+            }
+            if kind == StreamDragBack() return self.withItems(.DragBack, $items)
+            return self.withItems(.Drag, $items)
+        }
+        if kind == StreamDragDone() {
+            if lengthOf(data) != 1 return pasteEvent(.Nothing)
+            var out = pasteEvent(.DragDone)
+            const outcome = data.At(0) else {
+                return pasteEvent(.Nothing)
+            }
+            out.Dropped = outcome == 1
+            return out
+        }
+        if kind == StreamDragLeave() return pasteEvent(.DragLeave)
+        pasteEvent(.Nothing)
+    }
+
+    fn withItems(&self, kind PasteKind, $items own ClipItems) own PasteEvent {
+        var listed = items
+        var out = pasteEvent(kind)
+        out.Provider = self.provider(&listed)
+        out.Items = listed
+        out
+    }
+
+    fn clearReceived(&self) void {
+        var index = 0
+        while index < self.received.Len() {
+            // Go's pasteboard does not look at what RemoveAll returns either.
+            discard fs.RemoveTree(self.received.At(index), 1048576, 64)
+            index += 1
+        }
+        self.received = texts.NewList()
+    }
+
+    fn provider(&self, &items ClipItems) u64 {
+        const uris = ClipFileURIs(&items)
+        if uris.Len() == 0 return 0
+        self.nextProvider += 1
+        self.providers.Enqueue(own pasteProvider {
+            id = self.nextProvider
+            uris = uris
+            mapping = ClipMapping { From = texts.NewList() To = texts.NewList() }
+            started = false
+            done = false
+            fetching = 0
+            waiting = collections.NewQueue<own pasteWaiting>()
+        })
+        self.forgetOldProviders()
+        self.nextProvider
+    }
+
+    fn forgetOldProviders(&self) void {
+        while self.providers.Len() > 16 {
+            const oldest = self.providers.Dequeue()
+            match oldest {
+                Some(found): {}
+                None: {}
+            }
+        }
+    }
+
+    // Asks for what a local program pastes from items this link put on
+    // the clipboard: data at once, or nothing until the files behind
+    // them arrive, when an event brings it with the same token.
+    fn Provide(
+        &self,
+        provider u64,
+        mime String,
+        data bytes.Bytes,
+        token u64,
+        now i64
+    ) Option<own bytes.Bytes> {
+        if mime != ClipURIList() && mime != ClipGnomeCopied() return .Some(copiedBytes(data))
+        var count = self.providers.Len()
+        var ready = Option<own bytes.Bytes>.None
+        var found = false
+        while count > 0 {
+            count -= 1
+            const next = self.providers.Dequeue()
+            var entry = match next {
+                Some(one): one
+                None: {
+                    break
+                }
+            }
+            if entry.id == provider {
+                found = true
+                ready = self.provideFrom(&entry, mime, data, token, now)
+            }
+            self.providers.Enqueue($entry)
+        }
+        if !found return .Some(copiedBytes(data))
+        ready
+    }
+
+    fn provideFrom(
+        &self,
+        &entry pasteProvider,
+        mime String,
+        data bytes.Bytes,
+        token u64,
+        now i64
+    ) Option<own bytes.Bytes> {
+        if entry.done return .Some(rewritten(data, entry.mapping))
+        entry.waiting.Enqueue(own pasteWaiting {
+            token = token
+            mime = text.Copy(mime)
+            data = copiedBytes(data)
+        })
+        if !entry.started {
+            entry.started = true
+            self.startFetches(&entry, now)
+        }
+        if entry.fetching > 0 return .None
+        entry.done = true
+        const waited = entry.waiting.Dequeue()
+        match waited {
+            Some(one): .Some(rewritten(one.data, entry.mapping))
+            None: .Some(rewritten(data, entry.mapping))
+        }
+    }
+
+    fn startFetches(&self, &entry pasteProvider, now i64) void {
+        var index = 0
+        while index < entry.uris.Len() {
+            const uri = entry.uris.At(index)
+            index += 1
+            match self.fetcher.Start(uri, now) {
+                Ok(request): {
+                    self.fetches.Enqueue(pasteFetch {
+                        request = request.Id
+                        provider = entry.id
+                        uri = text.Copy(uri)
+                    })
+                    self.send(StreamFileAsk(), request.Message)
+                    entry.fetching += 1
+                }
+                Err(reason): self.Problems.Append("pasteboard: " + uri + ": " + reason)
+            }
+        }
+    }
+
+    fn takeFetch(&self, request u32) Option<pasteFetch> {
+        var count = self.fetches.Len()
+        var found = Option<pasteFetch>.None
+        while count > 0 {
+            count -= 1
+            const next = self.fetches.Dequeue()
+            match next {
+                Some(entry): {
+                    if entry.request == request {
+                        found = .Some(entry)
+                        continue
+                    }
+                    self.fetches.Enqueue($entry)
+                }
+                None: {}
+            }
+        }
+        found
+    }
+
+    fn ended(&self, done CarryDone, &out PasteEvent) void {
+        const fetch = match self.takeFetch(done.Id) {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        if fetch.provider == 0 {
+            out.Fetched.Enqueue(PasteFetched {
+                Id = done.Id
+                Path = text.Copy(done.Path)
+                Failed = done.Failed
+                Failure = text.Copy(done.Failure)
+            })
+            return
+        }
+        if done.Failed {
+            self.Problems.Append("pasteboard: " + fetch.uri + ": " + done.Failure)
+        } else {
+            self.received.Append(baseOf(done.Path))
+        }
+        var count = self.providers.Len()
+        while count > 0 {
+            count -= 1
+            const next = self.providers.Dequeue()
+            var entry = match next {
+                Some(one): one
+                None: {
+                    break
+                }
+            }
+            if entry.id == fetch.provider {
+                fetchedInto(&entry, fetch.uri, done, &out)
+            }
+            self.providers.Enqueue($entry)
+        }
+    }
+
+    // Ends the fetches that waited too long, as a fetch that stalled.
+    fn Expire(&self, now i64) own PasteEvent {
+        var out = pasteEvent(.Nothing)
+        var stalled = self.fetcher.Expire(now)
+        while stalled.Len() > 0 {
+            const next = stalled.Dequeue()
+            match next {
+                Some(done): self.ended(done, &out)
+                None: {}
+            }
+        }
+        out
+    }
+
+    // Returns when the next fetch runs out of time, if any is waiting.
+    fn Deadline(&self) Option<i64> {
+        self.fetcher.Deadline()
+    }
+
+    // Stops serving files, as when the session ends.
+    fn Close(&self) void {
+        self.server.Drop()
+    }
+}
+
+fn fetchedInto(&entry pasteProvider, uri String, done CarryDone, &out PasteEvent) void {
+    if !done.Failed {
+        entry.mapping.From.Append(text.Copy(uri))
+        entry.mapping.To.Append(CarryFileURI(done.Path))
+    }
+    if entry.fetching > 0 {
+        entry.fetching -= 1
+    }
+    if entry.fetching > 0 return
+    entry.done = true
+    while entry.waiting.Len() > 0 {
+        const next = entry.waiting.Dequeue()
+        match next {
+            Some(one): out.Ready.Enqueue(PasteReady {
+                Token = one.token
+                Data = rewritten(one.data, entry.mapping)
+            })
+            None: {}
+        }
+    }
+}
+
+fn rewritten(data bytes.Bytes, mapping ClipMapping) own bytes.Bytes {
+    const made = RewriteClip(data, mapping) else {
+        return copiedBytes(data)
+    }
+    made
+}
+
+// Makes a link that fetches files into a folder for an owner.
+fn NewPasteLink(dir String, owner CarryOwner) own PasteLink {
+    own PasteLink {
+        server = NewCarryServer()
+        fetcher = NewCarryFetcher(dir, owner)
+        received = texts.NewList()
+        providers = collections.NewQueue<own pasteProvider>()
+        fetches = collections.NewQueue<pasteFetch>()
+        nextProvider = 0
+        outbox = collections.NewQueue<own StreamOut>()
+        Problems = texts.NewList()
+    }
+}
