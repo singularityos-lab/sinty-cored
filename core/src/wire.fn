@@ -1,6 +1,7 @@
 package sinty.core
 
 import std.bytes
+import std.collections
 
 // The largest message the wire carries, its kind byte included.
 fn MaxMessage() u64 {
@@ -87,64 +88,219 @@ fn Frame(kind u64, payload bytes.Bytes) Result<own bytes.Bytes, WireError> {
     .Ok(made)
 }
 
+struct chunk {
+    data own bytes.Bytes
+}
+
+// Bytes kept in the order they came, as the pieces they came in, so that
+// adding more never copies what is already there.
+struct Chunks {
+    pieces own collections.Queue<chunk>
+    count u64
+
+    // Counts the bytes kept.
+    fn Len(self) u64 {
+        self.count
+    }
+
+    // Adds bytes at the end.
+    fn Add(&self, data bytes.Bytes) void {
+        const size = lengthOf(data)
+        if size == 0 return
+        self.pieces.Enqueue(chunk { data = copiedBytes(data) })
+        self.count += size
+    }
+
+    // Copies the first `size` bytes out without taking them.
+    fn Peek(&self, size u64) Result<own bytes.Bytes, WireError> {
+        if size > self.count return .Err(.Broken)
+        const made = bytes.NewBuilder(size) else {
+            return .Err(.Broken)
+        }
+        var out = made
+        var left = size
+        var turns = self.pieces.Len()
+        while turns > 0 {
+            turns -= 1
+            const next = self.pieces.Dequeue()
+            const held = match next {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            if left > 0 {
+                const length = lengthOf(held.data)
+                var used = length
+                if used > left {
+                    used = left
+                }
+                const part = held.data.Slice(0, used) else {
+                    return .Err(.Broken)
+                }
+                out.Write(part) else {
+                    return .Err(.Broken)
+                }
+                left -= used
+            }
+            self.pieces.Enqueue($held)
+        }
+        const finished = out.Finish() else {
+            return .Err(.Broken)
+        }
+        .Ok(finished)
+    }
+
+    // Takes the first `size` bytes out.
+    fn Take(&self, size u64) Result<own bytes.Bytes, WireError> {
+        if size > self.count return .Err(.Broken)
+        const made = bytes.NewBuilder(size) else {
+            return .Err(.Broken)
+        }
+        var out = made
+        var left = size
+        while left > 0 {
+            const next = self.pieces.Dequeue()
+            const held = match next {
+                Some(found): found
+                None: {
+                    return .Err(.Broken)
+                }
+            }
+            const length = lengthOf(held.data)
+            if length <= left {
+                out.Write(held.data) else {
+                    return .Err(.Broken)
+                }
+                left -= length
+                continue
+            }
+            const head = held.data.Slice(0, left) else {
+                return .Err(.Broken)
+            }
+            const tail = held.data.Slice(left, length) else {
+                return .Err(.Broken)
+            }
+            out.Write(head) else {
+                return .Err(.Broken)
+            }
+            self.pieces.Enqueue(chunk { data = tail })
+            self.rotateLast()
+            left = 0
+        }
+        self.count -= size
+        const finished = out.Finish() else {
+            return .Err(.Broken)
+        }
+        .Ok(finished)
+    }
+
+    // Moves the piece just put back at the end to the front again.
+    fn rotateLast(&self) void {
+        var turns = self.pieces.Len() - 1
+        while turns > 0 {
+            turns -= 1
+            const next = self.pieces.Dequeue()
+            match next {
+                Some(found): self.pieces.Enqueue($found)
+                None: {}
+            }
+        }
+    }
+
+    // Returns the first piece without taking it, for a write that may
+    // take only part of it.
+    fn First(&self) Option<own bytes.Bytes> {
+        if self.count == 0 return .None
+        const next = self.pieces.Dequeue()
+        const held = match next {
+            Some(found): found
+            None: {
+                return .None
+            }
+        }
+        const copied = copiedBytes(held.data)
+        self.pieces.Enqueue($held)
+        self.rotateLast()
+        .Some(copied)
+    }
+
+    // Drops the first `size` bytes.
+    fn Drop(&self, size u64) void {
+        match self.Take(size) {
+            Ok(gone): {}
+            // Dropping more than is kept drops everything.
+            Err(error): {
+                self.pieces.Clear()
+                self.count = 0
+            }
+        }
+    }
+}
+
+// Makes an empty set of bytes.
+fn NewChunks() own Chunks {
+    own Chunks { pieces = collections.NewQueue<chunk>() count = 0 }
+}
+
 // Puts messages back together from bytes as they come off a stream.
 struct WireReader {
-    pending own bytes.Bytes
+    pending own Chunks
     failed bool
 
     // Adds bytes that came off the stream.
     fn Feed(&self, data bytes.Bytes) Result<void, WireError> {
-        const joined = Joined(self.pending, data) else {
-            return .Err(.Broken)
-        }
-        self.pending = joined
+        self.pending.Add(data)
         .Ok
     }
 
     // Tells how many bytes wait for the rest of their message.
     fn Buffered(self) u64 {
-        lengthOf(self.pending)
+        self.pending.Len()
     }
 
     // Returns the next whole message, or nothing until more bytes come.
     // A bad length fails the stream for good.
     fn Next(&self) Result<Option<own Message>, WireError> {
         if self.failed return .Err(.TooLarge)
-        const size = lengthOf(self.pending)
+        const size = self.pending.Len()
         if size < 4 return .Ok(.None)
-        const length = big32At(self.pending, 0)
+        const head = self.pending.Peek(4) else error {
+            return .Err(error)
+        }
+        const length = big32At(head, 0)
         if length == 0 || length > MaxMessage() {
             self.failed = true
             return .Err(.TooLarge)
         }
         if size - 4 < length return .Ok(.None)
-        const kind = self.pending.At(4) else {
+        const whole = self.pending.Take(length + 4) else error {
+            return .Err(error)
+        }
+        const kind = whole.At(4) else {
             return .Err(.Broken)
         }
-        const payload = self.pending.Slice(5, 4 + length) else {
+        const payload = whole.Slice(5, length + 4) else {
             return .Err(.Broken)
         }
-        const rest = self.pending.Slice(4 + length, size) else {
-            return .Err(.Broken)
-        }
-        self.pending = rest
         .Ok(.Some(own Message { Kind = kind Payload = payload }))
     }
 
     // Takes back the bytes not yet read as messages, as a stream that
     // hands them to another reader does.
     fn Rest(&self) own bytes.Bytes {
-        const kept = replace self.pending with bytes.FromText("")
-        kept
+        const rest = self.pending.Take(self.pending.Len()) else {
+            return bytes.FromText("")
+        }
+        rest
     }
 }
 
 // Starts reading messages.
 fn NewWireReader() own WireReader {
-    own WireReader { pending = bytes.FromText("") failed = false }
+    own WireReader { pending = NewChunks() failed = false }
 }
 
-// Puts two byte strings one after the other.
 fn Joined(head bytes.Bytes, tail bytes.Bytes) Result<own bytes.Bytes, WireError> {
     const sized = bytes.NewBuilder(lengthOf(head) + lengthOf(tail)) else {
         return .Err(.Broken)

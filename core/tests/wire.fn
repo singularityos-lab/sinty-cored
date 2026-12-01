@@ -71,3 +71,57 @@ test "a length of zero or past the limit is refused" {
         Err(error): expect(DescribeWire(error) == "message too large")
     }
 }
+
+test "a piece that ends inside the next message keeps its tail for it" {
+    const one = Frame(13, bytes.FromText("alpha")) else {
+        panic("frame")
+    }
+    const two = Frame(14, bytes.FromText("beta")) else {
+        panic("frame")
+    }
+    const both = Joined(one, two) else {
+        panic("join")
+    }
+    const head = both.Slice(0, 13) else {
+        panic("slice")
+    }
+    const tail = both.Slice(13, lengthOf(both)) else {
+        panic("slice")
+    }
+    var reader = NewWireReader()
+    reader.Feed(head) else {
+        panic("feed")
+    }
+    var read = ""
+    match reader.Next() {
+        Ok(found): match found {
+            Some(message): {
+                read += texts.Lossy(message.Payload)
+            }
+            None: panic("first")
+        }
+        Err(error): panic(DescribeWire(error))
+    }
+    expect(reader.Buffered() == 3)
+    match reader.Next() {
+        Ok(found): match found {
+            Some(message): panic("early")
+            None: {}
+        }
+        Err(error): panic(DescribeWire(error))
+    }
+    reader.Feed(tail) else {
+        panic("feed")
+    }
+    match reader.Next() {
+        Ok(found): match found {
+            Some(message): {
+                read += texts.Lossy(message.Payload)
+            }
+            None: panic("second")
+        }
+        Err(error): panic(DescribeWire(error))
+    }
+    expect(read == "alphabeta")
+    expect(reader.Buffered() == 0)
+}
