@@ -1,0 +1,290 @@
+package sinty.core
+
+import std.text
+import texts
+import wpactl
+
+// Returns why a direct connection cannot start on this Wi-Fi card.
+fn P2PUnsupported() String {
+    "the Wi-Fi card cannot start a direct connection"
+}
+
+// Returns why a direct connection did not start in time.
+fn P2PTimeout() String {
+    "the direct connection did not start"
+}
+
+// A Wi-Fi Direct group this device owns: its interface and how others
+// join it.
+struct P2PGroup {
+    // Holds the interface of the group.
+    Interface String
+    // Holds the network name.
+    SSID String
+    // Holds the passphrase.
+    Passphrase String
+    // Holds the frequency in MHz, as wpa_supplicant writes it.
+    Frequency String
+}
+
+// Reads the event that says a group started; nothing when it is another
+// event or a group this device only joined.
+fn ParseStarted(line String) Option<P2PGroup> {
+    const at = match text.Find(line, "P2P-GROUP-STARTED ") {
+        Some(found): found
+        None: {
+            return .None
+        }
+    }
+    const parts = texts.Fields(texts.Slice(line, at, text.ByteLen(line)))
+    if parts.Len() < 3 || parts.At(2) != "GO" return .None
+    .Some(P2PGroup {
+        Interface = text.Copy(parts.At(1))
+        SSID = wpactl.Field(line, "ssid")
+        Passphrase = wpactl.Field(line, "passphrase")
+        Frequency = wpactl.Field(line, "freq")
+    })
+}
+
+fn p2pRequestWait() i64 {
+    5000000
+}
+
+// Starts and stops Wi-Fi Direct groups through wpa_supplicant, without
+// waiting: each returns a handle whose descriptor the caller watches.
+struct P2PControl {
+    // Holds the folder of the control sockets.
+    Dir String
+
+    fn device(self) Option<String> {
+        const found = wpactl.Devices(self.Dir, "p2p-dev-")
+        if found.Len() == 0 return .None
+        .Some(text.Copy(found.At(0)))
+    }
+
+    // Tells whether the Wi-Fi card can start a direct connection.
+    fn Supported(self) bool {
+        match self.device() {
+            Some(found): true
+            None: false
+        }
+    }
+
+    fn opened(self, device String) Result<own wpactl.Control, String> {
+        match wpactl.Open(self.Dir, device, "cored") {
+            Ok(control): .Ok(control)
+            Err(error): {
+                const path = self.Dir + "/" + device
+                .Err("dial unixgram " + path + ": connect: " + wpactl.Describe(error))
+            }
+        }
+    }
+
+    // Asks for a group; it is up, or gave up, once `patience` microseconds
+    // pass after both requests were answered.
+    fn Begin(self, now i64, patience i64) Result<own P2PStart, String> {
+        const device = match self.device() {
+            Some(found): found
+            None: {
+                return .Err(P2PUnsupported())
+            }
+        }
+        const madeControl = self.opened(device) else reason {
+            return .Err(reason)
+        }
+        var control = madeControl
+        match control.Send("ATTACH") {
+            Ok: {}
+            Err(error): {
+                control.Close()
+                return .Err(P2PUnsupported())
+            }
+        }
+        .Ok(own P2PStart {
+            control = control
+            stage = 0
+            deadline = now + p2pRequestWait()
+            patience = patience
+        })
+    }
+
+    // Asks to remove a group this device started.
+    fn End(self, group P2PGroup, now i64) Result<own P2PStop, String> {
+        const device = match self.device() {
+            Some(found): found
+            None: {
+                return .Err(P2PUnsupported())
+            }
+        }
+        const madeControl = self.opened(device) else reason {
+            return .Err(reason)
+        }
+        var control = madeControl
+        const remote = self.Dir + "/" + device
+        match control.Send("P2P_GROUP_REMOVE " + group.Interface) {
+            Ok: {}
+            Err(error): {
+                control.Close()
+                const reason = wpactl.Describe(error)
+                return .Err(notStopped("", "write unixgram " + remote + ": " + reason))
+            }
+        }
+        .Ok(own P2PStop { control = control remote = remote deadline = now + p2pRequestWait() })
+    }
+}
+
+fn notStopped(answer String, failure String) String {
+    "direct connection not stopped: " + answer + " " + failure
+}
+
+// Makes a control of the sockets wpa_supplicant keeps in its usual folder.
+fn NewP2PControl() P2PControl {
+    P2PControl { Dir = "/run/wpa_supplicant" }
+}
+
+// A group being started: watch `Descriptor`, call `Readable` when it is
+// readable and `Expire` once `Deadline` passes.
+struct P2PStart {
+    control own wpactl.Control
+    // Counts the answers that came: 0 while attaching, 1 while asking for
+    // the group, 2 while waiting for it.
+    stage u64
+    deadline i64
+    patience i64
+
+    // Returns the descriptor to watch.
+    fn Descriptor(self) i32 {
+        self.control.Descriptor()
+    }
+
+    // Returns when the current step gives up.
+    fn Deadline(self) i64 {
+        self.deadline
+    }
+
+    // Reads what came and returns how the start ended once it has: the
+    // group, or why it failed.
+    fn Readable(&self, now i64) Option<Result<P2PGroup, String>> {
+        while true {
+            const next = match self.control.Next(0) {
+                Ok(found): found
+                Err(error): {
+                    return .Some(.Err(self.failure()))
+                }
+            }
+            const message = match next {
+                Some(found): found
+                None: {
+                    return .None
+                }
+            }
+            match self.take(message, now) {
+                Some(ended): {
+                    return .Some(ended)
+                }
+                None: {}
+            }
+        }
+        .None
+    }
+
+    fn take(&self, message String, now i64) Option<Result<P2PGroup, String>> {
+        if self.stage < 2 {
+            if wpactl.IsEvent(message) return .None
+            if texts.TrimSpace(message) != "OK" return .Some(.Err(P2PUnsupported()))
+            if self.stage == 0 {
+                match self.control.Send("P2P_GROUP_ADD") {
+                    Ok: {}
+                    Err(error): {
+                        return .Some(.Err(P2PUnsupported()))
+                    }
+                }
+                self.stage = 1
+                self.deadline = now + p2pRequestWait()
+                return .None
+            }
+            self.stage = 2
+            self.deadline = now + self.patience
+            return .None
+        }
+        match ParseStarted(message) {
+            Some(group): .Some(.Ok(group))
+            None: {
+                if text.Contains(message, "P2P-GROUP-FORMATION-FAILURE") {
+                    return .Some(.Err(P2PTimeout()))
+                }
+                .None
+            }
+        }
+    }
+
+    fn failure(self) String {
+        if self.stage < 2 return P2PUnsupported()
+        P2PTimeout()
+    }
+
+    // Returns why the start failed when its time ran out, or nothing
+    // while there is time left.
+    fn Expire(self, now i64) Option<String> {
+        if now < self.deadline return .None
+        .Some(self.failure())
+    }
+
+    // Lets the control socket go.
+    fn Close(&self) void {
+        self.control.Close()
+    }
+}
+
+// A group being removed: watch `Descriptor` like a start.
+struct P2PStop {
+    control own wpactl.Control
+    remote String
+    deadline i64
+
+    // Returns the descriptor to watch.
+    fn Descriptor(self) i32 {
+        self.control.Descriptor()
+    }
+
+    // Returns when the removal gives up.
+    fn Deadline(self) i64 {
+        self.deadline
+    }
+
+    // Reads what came and returns how the removal ended once it has.
+    fn Readable(&self) Option<Result<void, String>> {
+        while true {
+            const next = match self.control.Next(0) {
+                Ok(found): found
+                Err(error): {
+                    const reason = "read unixgram " + self.remote + ": " + wpactl.Describe(error)
+                    return .Some(.Err(notStopped("", reason)))
+                }
+            }
+            const message = match next {
+                Some(found): found
+                None: {
+                    return .None
+                }
+            }
+            if wpactl.IsEvent(message) continue
+            const answer = texts.TrimSpace(message)
+            if answer == "OK" return .Some(.Ok)
+            return .Some(.Err(notStopped(answer, "<nil>")))
+        }
+        .None
+    }
+
+    // Returns why the removal failed when its time ran out.
+    fn Expire(self, now i64) Option<String> {
+        if now < self.deadline return .None
+        const local = text.Copy(self.control.Local)
+        .Some(notStopped("", "read unixgram " + local + "->" + self.remote + ": i/o patience"))
+    }
+
+    // Lets the control socket go.
+    fn Close(&self) void {
+        self.control.Close()
+    }
+}

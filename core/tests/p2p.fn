@@ -1,0 +1,181 @@
+package sinty.core
+
+import linux
+import std.bytes
+import std.text
+
+fn supplicantAsked(server i32) linux.LocalReceived {
+    const got = linux.ReceiveLocalFrom(server, 512) else {
+        panic("nothing was asked")
+    }
+    got
+}
+
+fn supplicantSays(server i32, to String, message String) void {
+    linux.SendLocalTo(server, to, bytes.FromText(message)) else {
+        panic("cannot answer")
+    }
+}
+
+fn askedText(asked linux.LocalReceived) String {
+    const command = asked.Data.Text() else {
+        panic("not text")
+    }
+    command
+}
+
+fn stillStarting(found Option<Result<P2PGroup, String>>) bool {
+    match found {
+        Some(ended): match ended {
+            Ok(group): false
+            Err(reason): false
+        }
+        None: true
+    }
+}
+
+fn startedLine() String {
+    "<3>P2P-GROUP-STARTED p2p-wlan0-0 GO ssid=\"DIRECT-x7 Sinty Core\" " +
+        "freq=5180 passphrase=\"k3Hd9aQp\" go_dev_addr=02:00:00:00:01:00"
+}
+
+test "a group starts and stops" {
+    const dir = scratchDir("p2p-start")
+    const control = P2PControl { Dir = text.Copy(dir) }
+    expect(!control.Supported())
+    match control.Begin(0, 2000000) {
+        Ok(found): panic("started without a P2P device")
+        Err(reason): expect(reason == P2PUnsupported())
+    }
+    const server = linux.BindLocal(dir + "/p2p-dev-wlan0") else {
+        panic("bind")
+    }
+    expect(control.Supported())
+    const madeStart = control.Begin(0, 2000000) else reason {
+        panic(reason)
+    }
+    var start = madeStart
+    const attach = supplicantAsked(server)
+    expect(askedText(attach) == "ATTACH")
+    supplicantSays(server, attach.From, "OK\n")
+    expect(stillStarting(start.Readable(10)))
+    expect(start.Deadline() == 5000010)
+    const add = supplicantAsked(server)
+    expect(askedText(add) == "P2P_GROUP_ADD")
+    supplicantSays(server, add.From, "OK\n")
+    expect(stillStarting(start.Readable(20)))
+    expect(start.Deadline() == 2000020)
+    supplicantSays(server, add.From, startedLine())
+    const ended = match start.Readable(30) {
+        Some(found): found
+        None: {
+            panic("the group did not come")
+        }
+    }
+    const group = ended else reason {
+        panic(reason)
+    }
+    expect(group.Interface == "p2p-wlan0-0" && group.SSID == "DIRECT-x7 Sinty Core")
+    expect(group.Passphrase == "k3Hd9aQp" && group.Frequency == "5180")
+    start.Close()
+    const madeStop = control.End(group, 0) else reason {
+        panic(reason)
+    }
+    var stop = madeStop
+    const remove = supplicantAsked(server)
+    expect(askedText(remove) == "P2P_GROUP_REMOVE p2p-wlan0-0")
+    supplicantSays(server, remove.From, "OK\n")
+    match stop.Readable() {
+        Some(done): match done {
+            Ok: {}
+            Err(reason): panic(reason)
+        }
+        None: panic("no answer to the removal")
+    }
+    stop.Close()
+    linux.CloseDescriptor(server)
+}
+
+test "a refused or failed group is reported as the Go service does" {
+    const dir = scratchDir("p2p-refused")
+    const control = P2PControl { Dir = text.Copy(dir) }
+    const server = linux.BindLocal(dir + "/p2p-dev-wlan0") else {
+        panic("bind")
+    }
+    const madeRefused = control.Begin(0, 2000000) else reason {
+        panic(reason)
+    }
+    var refused = madeRefused
+    const attach = supplicantAsked(server)
+    supplicantSays(server, attach.From, "FAIL\n")
+    match refused.Readable(1) {
+        Some(ended): match ended {
+            Ok(group): panic("a refusal started a group")
+            Err(reason): expect(reason == P2PUnsupported())
+        }
+        None: panic("a refusal was not seen")
+    }
+    refused.Close()
+    const madeFailing = control.Begin(0, 2000000) else reason {
+        panic(reason)
+    }
+    var failing = madeFailing
+    const second = supplicantAsked(server)
+    supplicantSays(server, second.From, "OK\n")
+    expect(stillStarting(failing.Readable(1)))
+    const add = supplicantAsked(server)
+    supplicantSays(server, add.From, "<3>CTRL-EVENT-SCAN-STARTED ")
+    supplicantSays(server, add.From, "OK\n")
+    supplicantSays(server, add.From, "<3>P2P-GROUP-STARTED p2p-wlan0-0 client ssid=\"x\" freq=2412")
+    expect(stillStarting(failing.Readable(2)))
+    supplicantSays(server, add.From, "<3>P2P-GROUP-FORMATION-FAILURE ")
+    match failing.Readable(3) {
+        Some(ended): match ended {
+            Ok(group): panic("a failure started a group")
+            Err(reason): expect(reason == P2PTimeout())
+        }
+        None: panic("a failure was not seen")
+    }
+    failing.Close()
+    const madeSlow = control.Begin(0, 2000000) else reason {
+        panic(reason)
+    }
+    var slow = madeSlow
+    expect(askedText(supplicantAsked(server)) == "ATTACH")
+    match slow.Expire(4999999) {
+        Some(reason): panic("expired early")
+        None: {}
+    }
+    match slow.Expire(5000000) {
+        Some(reason): expect(reason == P2PUnsupported())
+        None: panic("did not expire")
+    }
+    slow.Close()
+    const group = P2PGroup { Interface = "p2p-wlan0-0" SSID = "" Passphrase = "" Frequency = "" }
+    const madeStop = control.End(group, 0) else reason {
+        panic(reason)
+    }
+    var stop = madeStop
+    const remove = supplicantAsked(server)
+    supplicantSays(server, remove.From, "FAIL\n")
+    match stop.Readable() {
+        Some(done): match done {
+            Ok: panic("a refused removal passed")
+            Err(reason): expect(reason == "direct connection not stopped: FAIL <nil>")
+        }
+        None: panic("no answer to the removal")
+    }
+    stop.Close()
+    linux.CloseDescriptor(server)
+}
+
+test "only groups this device owns are taken" {
+    match ParseStarted("<3>P2P-GROUP-STARTED p2p-wlan0-0 client ssid=\"x\" freq=2412") {
+        Some(found): panic("client group taken as ours")
+        None: {}
+    }
+    match ParseStarted(startedLine()) {
+        Some(found): expect(found.SSID == "DIRECT-x7 Sinty Core")
+        None: panic("our group was missed")
+    }
+}
