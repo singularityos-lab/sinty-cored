@@ -1,0 +1,342 @@
+package sinty.core
+
+import busservice
+import dbus
+import std.bytes
+import std.text
+
+fn bleCall(path String, interface String, member String) own dbus.Message {
+    var call = dbus.NewMethodCall("", path, interface, member)
+    call.Serial = 7
+    call.Sender = ":1.2"
+    call
+}
+
+fn withTexts(&call dbus.Message, first String, second String) void {
+    const created = dbus.NewEncoder()
+    match created {
+        Some(encoder): {
+            var body = encoder
+            body.String(first)
+            var signature = "s"
+            if second != "" {
+                body.String(second)
+                signature = "ss"
+            }
+            expect(call.SetArguments(signature, $body))
+        }
+        None: panic("encoder")
+    }
+}
+
+fn withNoOptions(&call dbus.Message) void {
+    const created = dbus.NewEncoder()
+    match created {
+        Some(encoder): {
+            var body = encoder
+            const none = body.BeginArray(8)
+            body.EndArray(none)
+            expect(call.SetArguments("a{sv}", $body))
+        }
+        None: panic("encoder")
+    }
+}
+
+fn textValue(reply dbus.Message) String {
+    expect(reply.Signature == "v")
+    const arguments = reply.Arguments()
+    match arguments {
+        Some(decoder): {
+            var reader = decoder
+            const kind = reader.Signature()
+            expect(kind == "s")
+            reader.String()
+        }
+        None: ""
+    }
+}
+
+fn bytesReply(reply dbus.Message) String {
+    expect(reply.Signature == "ay")
+    const arguments = reply.Arguments()
+    match arguments {
+        Some(decoder): {
+            var reader = decoder
+            const madeBuilder = bytes.NewBuilder(4096) else {
+                panic("builder")
+            }
+            var builder = madeBuilder
+            const end = reader.BeginArray(1)
+            while reader.More(end) {
+                builder.WriteByte(u64.From(reader.Byte())) else {
+                    panic("write")
+                }
+            }
+            const data = builder.Finish() else {
+                panic("finish")
+            }
+            const value = data.Text() else {
+                panic("not text")
+            }
+            value
+        }
+        None: ""
+    }
+}
+
+test "bluez reaches the objects through godbus's method tables" {
+    var table = busservice.NoExports()
+    AddBleExports(&table)
+    const managed = bleCall(BleRoot(), "", "GetManagedObjects")
+    const found = table.Resolve(managed)
+    expect(found.Reaches() && found.Interface == "org.freedesktop.DBus.ObjectManager")
+    var read = bleCall(blePresence(), "org.bluez.GattCharacteristic1", "ReadValue")
+    withNoOptions(&read)
+    expect(table.Resolve(read).Reaches())
+    const bare = bleCall(blePresence(), "org.bluez.GattCharacteristic1", "ReadValue")
+    expect(!table.Resolve(bare).Reaches())
+    const parent = bleCall("/dev/sinty/Core1", "org.freedesktop.DBus.Introspectable", "Introspect")
+    expect(table.Resolve(parent).Lists())
+    const children = "<node>\n\t<node name=\"advertisement0\"/>\n" +
+        "\t<node name=\"gatt\"/>\n</node>"
+    expect(table.Children("/dev/sinty/Core1") == children)
+}
+
+test "the application tree, the properties and their errors" {
+    var peripheral = NewPeripheral("Sinty Core")
+    const managed = bleCall(BleRoot(), "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")
+    const tree = peripheral.Answer(managed, "org.freedesktop.DBus.ObjectManager")
+    expect(tree.Reply.Signature == "a{oa{sa{sv}}}")
+    const arguments = tree.Reply.Arguments()
+    var reader = match arguments {
+        Some(found): found
+        None: {
+            panic("no tree")
+        }
+    }
+    var paths = ""
+    const end = reader.BeginArray(8)
+    while reader.More(end) {
+        reader.BeginStruct()
+        paths += reader.ObjectPath() + " "
+        reader.Skip("a{sa{sv}}")
+    }
+    expect(!reader.Failed())
+    expect(paths == bleService() + " " + blePresence() + " " + bleControl() + " ")
+    var name = bleCall(BleAdvert(), "org.freedesktop.DBus.Properties", "Get")
+    withTexts(&name, "org.bluez.LEAdvertisement1", "LocalName")
+    const named = peripheral.Answer(name, "org.freedesktop.DBus.Properties")
+    expect(textValue(named.Reply) == "Sinty Core")
+    var uuid = bleCall(bleService(), "org.freedesktop.DBus.Properties", "Get")
+    withTexts(&uuid, "org.bluez.GattService1", "UUID")
+    const identified = peripheral.Answer(uuid, "org.freedesktop.DBus.Properties")
+    expect(textValue(identified.Reply) == BleServiceUUID())
+    var missing = bleCall(bleService(), "org.freedesktop.DBus.Properties", "Get")
+    withTexts(&missing, "org.bluez.GattService1", "Nothing")
+    const refused = peripheral.Answer(missing, "org.freedesktop.DBus.Properties")
+    expect(refused.Reply.IsFailure() && busservice.ErrorText(refused.Reply) == "no such property")
+    expect(refused.Reply.ErrorName == "org.freedesktop.DBus.Error.Failed")
+    var all = bleCall(bleService(), "org.freedesktop.DBus.Properties", "GetAll")
+    withTexts(&all, "org.bluez.Other", "")
+    const nothing = peripheral.Answer(all, "org.freedesktop.DBus.Properties")
+    expect(nothing.Reply.Signature == "a{sv}" && !nothing.Reply.IsFailure())
+}
+
+test "phones read the presence, are told about it and write commands" {
+    var peripheral = NewPeripheral("Sinty Core")
+    match peripheral.SetPresence(bytes.FromText("locked")) {
+        Some(signal): panic("told before a phone asked")
+        None: {}
+    }
+    const start = bleCall(blePresence(), "org.bluez.GattCharacteristic1", "StartNotify")
+    expect(!peripheral.Answer(start, "org.bluez.GattCharacteristic1").Reply.IsFailure())
+    const told = match peripheral.SetPresence(bytes.FromText("unlocked")) {
+        Some(signal): signal
+        None: {
+            panic("not told")
+        }
+    }
+    expect(told.Path == blePresence() && told.Member == "PropertiesChanged")
+    expect(told.Signature == "sa{sv}as")
+    var read = bleCall(blePresence(), "org.bluez.GattCharacteristic1", "ReadValue")
+    withNoOptions(&read)
+    expect(bytesReply(peripheral.Answer(read, "org.bluez.GattCharacteristic1").Reply) == "unlocked")
+    const stop = bleCall(blePresence(), "org.bluez.GattCharacteristic1", "StopNotify")
+    expect(!peripheral.Answer(stop, "org.bluez.GattCharacteristic1").Reply.IsFailure())
+    match peripheral.SetPresence(bytes.FromText("away")) {
+        Some(signal): panic("told after the phone stopped")
+        None: {}
+    }
+    var write = bleCall(bleControl(), "org.bluez.GattCharacteristic1", "WriteValue")
+    const created = dbus.NewEncoder()
+    var body = match created {
+        Some(encoder): encoder
+        None: {
+            panic("encoder")
+        }
+    }
+    const value = body.BeginArray(1)
+    body.Byte(108)
+    body.Byte(111)
+    body.Byte(99)
+    body.Byte(107)
+    body.EndArray(value)
+    const options = body.BeginArray(8)
+    body.BeginStruct()
+    body.String("offset")
+    body.Variant("q")
+    body.Uint16(0)
+    body.BeginStruct()
+    body.String("device")
+    body.Variant("o")
+    body.ObjectPath("/org/bluez/hci0/dev_AA")
+    body.EndArray(options)
+    expect(write.SetArguments("aya{sv}", $body))
+    var answered = peripheral.Answer(write, "org.bluez.GattCharacteristic1")
+    expect(answered.Reply.IsReturn())
+    const written = replace answered.Write with .None
+    match written {
+        Some(found): {
+            expect(found.Device == "/org/bluez/hci0/dev_AA")
+            const command = found.Value.Text() else {
+                panic("not text")
+            }
+            expect(command == "lock")
+        }
+        None: panic("the write was lost")
+    }
+}
+
+fn adaptersReply(call dbus.Message) own dbus.Message {
+    var reply = dbus.NewReturn(call)
+    const created = dbus.NewEncoder()
+    var body = match created {
+        Some(encoder): encoder
+        None: {
+            panic("encoder")
+        }
+    }
+    const objects = body.BeginArray(8)
+    adapterEntry(&body, "/org/bluez/hci1", true)
+    adapterEntry(&body, "/org/bluez/hci2", false)
+    adapterEntry(&body, "/org/bluez/hci0", true)
+    body.EndArray(objects)
+    expect(reply.SetArguments("a{oa{sa{sv}}}", $body))
+    reply
+}
+
+fn adapterEntry(&body dbus.Encoder, path String, advertises bool) void {
+    body.BeginStruct()
+    body.ObjectPath(path)
+    const interfaces = body.BeginArray(8)
+    emptyInterface(&body, "org.bluez.Adapter1")
+    emptyInterface(&body, "org.bluez.GattManager1")
+    if advertises {
+        emptyInterface(&body, "org.bluez.LEAdvertisingManager1")
+    }
+    body.EndArray(interfaces)
+}
+
+fn emptyInterface(&body dbus.Encoder, name String) void {
+    body.BeginStruct()
+    body.String(name)
+    const none = body.BeginArray(8)
+    body.EndArray(none)
+}
+
+fn unregisters(call dbus.Message, member String, path String) bool {
+    call.Member == member && pathArgument(call) == path
+}
+
+fn pathArgument(call dbus.Message) String {
+    const arguments = call.Arguments()
+    match arguments {
+        Some(decoder): {
+            var reader = decoder
+            reader.ObjectPath()
+        }
+        None: ""
+    }
+}
+
+test "the Core is announced on the first adapter and taken off again" {
+    var peripheral = NewPeripheral("Sinty Core")
+    var asked = peripheral.Begin()
+    expect(asked.Destination == "org.bluez" && asked.Path == "/")
+    expect(asked.Member == "GetManagedObjects" && peripheral.Waiting())
+    asked.Serial = 3
+    const listed = adaptersReply(asked)
+    var step1 = peripheral.Answered(listed)
+    const taken1 = replace step1.Next with .None
+    var register = match taken1 {
+        Some(found): found
+        None: {
+            panic("no registration")
+        }
+    }
+    expect(register.Path == "/org/bluez/hci0" && register.Member == "RegisterApplication")
+    expect(register.Signature == "oa{sv}" && pathArgument(register) == BleRoot())
+    register.Serial = 4
+    var step2 = peripheral.Answered(dbus.NewReturn(register))
+    const taken2 = replace step2.Next with .None
+    var advertise = match taken2 {
+        Some(found): found
+        None: {
+            panic("no advertisement")
+        }
+    }
+    expect(advertise.Member == "RegisterAdvertisement" && pathArgument(advertise) == BleAdvert())
+    const done = peripheral.Answered(dbus.NewReturn(advertise))
+    expect(done.Started && done.Failure == "" && !peripheral.Waiting())
+    var leaving = peripheral.Stop()
+    expect(leaving.Len() == 2)
+    match leaving.Dequeue() {
+        Some(found): expect(unregisters(found, "UnregisterAdvertisement", BleAdvert()))
+        None: panic("no unregistration")
+    }
+    match leaving.Dequeue() {
+        Some(found): expect(unregisters(found, "UnregisterApplication", BleRoot()))
+        None: panic("no unregistration")
+    }
+    expect(peripheral.Stop().Len() == 0)
+}
+
+test "without an adapter, or refused, the Core is not announced" {
+    var peripheral = NewPeripheral("Sinty Core")
+    var asked = peripheral.Begin()
+    asked.Serial = 3
+    const unknownName = "org.freedesktop.DBus.Error.ServiceUnknown"
+    const unknown = dbus.NewFailure(asked, unknownName, "The name is not activatable")
+    const none = peripheral.Answered(unknown)
+    expect(none.Failure == NoAdapter() && !none.Started && !peripheral.Waiting())
+    var again = peripheral.Begin()
+    again.Serial = 5
+    var step3 = peripheral.Answered(adaptersReply(again))
+    const taken3 = replace step3.Next with .None
+    var register = match taken3 {
+        Some(found): found
+        None: {
+            panic("no registration")
+        }
+    }
+    register.Serial = 6
+    var step4 = peripheral.Answered(dbus.NewReturn(register))
+    const taken4 = replace step4.Next with .None
+    var advertise = match taken4 {
+        Some(found): found
+        None: {
+            panic("no advertisement")
+        }
+    }
+    advertise.Serial = 7
+    const most = "Maximum advertisements reached"
+    const refusal = dbus.NewFailure(advertise, "org.bluez.Error.Failed", most)
+    var step = peripheral.Answered(refusal)
+    expect(step.Failure == "Maximum advertisements reached" && !step.Started)
+    const undo = replace step.Next with .None
+    match undo {
+        Some(found): expect(unregisters(found, "UnregisterApplication", BleRoot()))
+        None: panic("the application stayed registered")
+    }
+    expect(peripheral.Stop().Len() == 0)
+}

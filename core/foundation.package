@@ -4,6 +4,8 @@ version 1.0.0
 language 1
 source src
 test_source tests
+dependency busservice ^0.1.16 registry foundation
+dependency dbus ^0.1.4 registry foundation
 dependency crypto ^0.1.1 registry foundation
 dependency gofiles ^0.1.2 registry foundation
 dependency flate ^0.1.0 registry foundation

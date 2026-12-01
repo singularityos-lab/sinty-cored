@@ -1,7 +1,9 @@
 format foundation.lock/v1
 root sinty.core 1.0.0
 target linux
+package busservice 0.1.17 sha256:6f55ae321c3357eeff57df9296751d6dfc66ccc644700816dac7e6a45fbd6027 registry foundation
 package crypto 0.1.1 sha256:2c7ac841d0842e56b7af64fe2b4f42439a434c3202967a3ae72bcb4babe7788e registry foundation
+package dbus 0.1.4 sha256:c59768dbce11f6f46ffa0274d26b6bbf73e5770f62c09678ac0f9d2e5eebc447 registry foundation
 package flate 0.1.0 sha256:c27b081dc87824a38e01c1075ab69d756f8d7f76d071d084018f286e7dedfa04 registry foundation
 package gofiles 0.1.2 sha256:358662abe731e30ddad0f557f7c1d3b2ce46218be0121935b1ef2f8a723f5bbe registry foundation
 package gojson 0.1.0 sha256:cb7c8f5094976b932aa35a3ab81e48391c149270b9352836d8fead03a870dd22 registry foundation
@@ -13,6 +15,9 @@ package sintytpm 0.1.1 sha256:8d4c3d7e512d7baa05e730a759944cfb08c4c34e16c5f8e1e3
 package tar 0.1.0 sha256:c872ccf30ca9d97bfb3c3e2fddca6be032ced1812220767a8cc76edf8f419ff7 registry foundation
 package texts 0.1.10 sha256:97d0feefaf134bf1433d5f47a35e7d445bd59e39d1b589bfd3e10bf91e3e88d3 registry foundation
 package wpactl 0.1.1 sha256:f6bc191c992141eb1a25d3cdb12cd4d108b02cdd4779ab65b0df63837c0c0f3a registry foundation
+edge busservice dbus
+edge busservice linux
+edge busservice texts
 edge crypto texts
 edge flate texts
 edge gofiles linux
@@ -21,7 +26,9 @@ edge gojson texts
 edge linux texts
 edge pixels texts
 edge recoverycode texts
+edge sinty.core busservice
 edge sinty.core crypto
+edge sinty.core dbus
 edge sinty.core flate
 edge sinty.core gofiles
 edge sinty.core gojson

@@ -1,0 +1,511 @@
+package sinty.core
+
+import busservice
+import dbus
+import std.bytes
+import std.collections
+import std.text
+
+// Returns the UUID of the Sinty Core Bluetooth service.
+fn BleServiceUUID() String {
+    "7d5c0001-5e1f-4c1b-9a43-53696e747901"
+}
+
+// Returns the UUID of the characteristic a phone reads the presence from.
+fn BlePresenceUUID() String {
+    "7d5c0002-5e1f-4c1b-9a43-53696e747901"
+}
+
+// Returns the UUID of the characteristic a phone writes commands to.
+fn BleControlUUID() String {
+    "7d5c0003-5e1f-4c1b-9a43-53696e747901"
+}
+
+// Returns why Bluetooth cannot be announced.
+fn NoAdapter() String {
+    "no Bluetooth adapter is available"
+}
+
+fn bluez() String {
+    "org.bluez"
+}
+
+fn gattService() String {
+    "org.bluez.GattService1"
+}
+
+fn gattCharacteristic() String {
+    "org.bluez.GattCharacteristic1"
+}
+
+fn advertisementInterface() String {
+    "org.bluez.LEAdvertisement1"
+}
+
+fn objectManager() String {
+    "org.freedesktop.DBus.ObjectManager"
+}
+
+fn propertiesOf() String {
+    "org.freedesktop.DBus.Properties"
+}
+
+// Returns the path of the GATT application.
+fn BleRoot() String {
+    "/dev/sinty/Core1/gatt"
+}
+
+fn bleService() String {
+    BleRoot() + "/service0"
+}
+
+fn blePresence() String {
+    bleService() + "/char0"
+}
+
+fn bleControl() String {
+    bleService() + "/char1"
+}
+
+// Returns the path of the advertisement.
+fn BleAdvert() String {
+    "/dev/sinty/Core1/advertisement0"
+}
+
+// Adds the objects of the peripheral to the exports of the connection,
+// with the methods godbus finds on the Go objects.
+fn AddBleExports(&table busservice.Exports) void {
+    const properties = "Get:ss GetAll:s Set:ssv"
+    table.Add(BleRoot(), objectManager(), "GetManagedObjects:")
+    table.Add(bleService(), propertiesOf(), properties)
+    table.Add(blePresence(), propertiesOf(), properties)
+    table.Add(blePresence(), gattCharacteristic(), "ReadValue:a{sv} StartNotify: StopNotify:")
+    table.Add(bleControl(), propertiesOf(), properties)
+    table.Add(bleControl(), gattCharacteristic(), "WriteValue:aya{sv}")
+    table.Add(BleAdvert(), propertiesOf(), properties)
+    table.Add(BleAdvert(), advertisementInterface(), "Release:")
+}
+
+fn bytesShape(value bytes.Bytes) busservice.Shape {
+    var shape = busservice.NewShape("ay")
+    const size = match value.Len() {
+        Ok(found): found
+        Err(error): 0
+    }
+    const count = i32.From(size) else {
+        shape.Count(0)
+        return shape
+    }
+    shape.Count(count)
+    var index u64 = 0
+    while index < size {
+        match value.At(index) {
+            Ok(found): match i64.From(found) {
+                Ok(number): shape.Number(number)
+                Err(error): shape.Number(0)
+            }
+            Err(error): shape.Number(0)
+        }
+        index += 1
+    }
+    shape
+}
+
+fn textsShape(first String) busservice.Shape {
+    var shape = busservice.NewShape("as")
+    shape.Count(1)
+    shape.Text(first)
+    shape
+}
+
+fn flagsShape(first String, second String) busservice.Shape {
+    var shape = busservice.NewShape("as")
+    if second == "" {
+        shape.Count(1)
+        shape.Text(first)
+        return shape
+    }
+    shape.Count(2)
+    shape.Text(first)
+    shape.Text(second)
+    shape
+}
+
+// A write a phone made to the control characteristic.
+struct BleWrite {
+    // Holds the object path of the phone, or nothing.
+    Device String
+    // Holds what it wrote.
+    Value own bytes.Bytes
+}
+
+// What a call to the peripheral comes to: the reply, and the write it
+// carried when it was one.
+struct BleAnswer {
+    // Holds the reply to send.
+    Reply own dbus.Message
+    // Holds the write to act on, when the call was one.
+    Write Option<own BleWrite>
+}
+
+fn plainAnswer($reply own dbus.Message) own BleAnswer {
+    own BleAnswer { Reply = reply Write = .None }
+}
+
+// What a reply from BlueZ comes to while the peripheral starts.
+struct BleStep {
+    // Holds the next call to send to BlueZ, when there is one.
+    Next Option<own dbus.Message>
+    // Tells that the peripheral is announced.
+    Started bool
+    // Holds why it could not be announced, or nothing.
+    Failure String
+}
+
+fn bleStep($next Option<own dbus.Message>, started bool, failure String) own BleStep {
+    own BleStep { Next = next Started = started Failure = text.Copy(failure) }
+}
+
+// The GATT peripheral a headless Core announces to phones: a service with
+// a presence characteristic phones read and are told about, a control
+// characteristic they write commands to, and an advertisement with the
+// name of the Core.
+struct Peripheral {
+    name String
+    adapter String
+    value own bytes.Bytes
+    notifies bool
+    // Counts the steps of starting: 1 while BlueZ lists its adapters,
+    // 2 while it takes the application, 3 while it takes the
+    // advertisement, 4 once announced, 0 when not started.
+    stage u32
+    found String
+
+    // Returns the properties of an interface of an object, and whether
+    // the object has that interface.
+    fn properties(self, path String, interface String) Option<busservice.Values> {
+        var values = busservice.NoValues()
+        if path == bleService() && interface == gattService() {
+            values.Text("UUID", BleServiceUUID())
+            values.Flag("Primary", true)
+            return .Some(values)
+        }
+        if path == blePresence() && interface == gattCharacteristic() {
+            values.Text("UUID", BlePresenceUUID())
+            values.Path("Service", bleService())
+            values.Shaped("Flags", flagsShape("encrypt-read", "notify"))
+            values.Shaped("Value", bytesShape(self.value))
+            return .Some(values)
+        }
+        if path == bleControl() && interface == gattCharacteristic() {
+            values.Text("UUID", BleControlUUID())
+            values.Path("Service", bleService())
+            values.Shaped("Flags", flagsShape("encrypt-authenticated-write", ""))
+            return .Some(values)
+        }
+        if path == BleAdvert() && interface == advertisementInterface() {
+            values.Text("Type", "peripheral")
+            values.Shaped("ServiceUUIDs", textsShape(BleServiceUUID()))
+            values.Text("LocalName", self.name)
+            return .Some(values)
+        }
+        .None
+    }
+
+    fn interfaceOf(self, path String) String {
+        if path == bleService() return gattService()
+        if path == BleAdvert() return advertisementInterface()
+        gattCharacteristic()
+    }
+
+    fn managedObjects(self, call dbus.Message) own dbus.Message {
+        var reply = dbus.NewReturn(call)
+        const created = dbus.NewEncoder()
+        var body = match created {
+            Some(encoder): encoder
+            None: {
+                return busservice.Failed(call, "out of memory")
+            }
+        }
+        const objects = body.BeginArray(8)
+        self.describe(&body, bleService())
+        self.describe(&body, blePresence())
+        self.describe(&body, bleControl())
+        body.EndArray(objects)
+        if !reply.SetArguments("a{oa{sa{sv}}}", $body) {
+            return busservice.Failed(call, "reply too large")
+        }
+        reply
+    }
+
+    fn describe(self, &body dbus.Encoder, path String) void {
+        const interface = self.interfaceOf(path)
+        body.BeginStruct()
+        body.ObjectPath(path)
+        const interfaces = body.BeginArray(8)
+        body.BeginStruct()
+        body.String(interface)
+        match self.properties(path, interface) {
+            Some(values): values.Encode(&body)
+            None: {
+                const none = body.BeginArray(8)
+                body.EndArray(none)
+            }
+        }
+        body.EndArray(interfaces)
+    }
+
+    fn propertyCall(self, call dbus.Message) own dbus.Message {
+        const request = busservice.ReadPropertyRequest(call)
+        if !request.Valid return busservice.InvalidArguments(call)
+        if call.Member == "Set" return busservice.Failed(call, "read only")
+        const found = self.properties(call.Path, request.Interface)
+        const values = match found {
+            Some(held): held
+            None: busservice.NoValues()
+        }
+        if call.Member == "GetAll" return busservice.ValuesReply(call, values)
+        match busservice.ValueReply(call, values, request.Name) {
+            Some(reply): reply
+            None: busservice.Failed(call, "no such property")
+        }
+    }
+
+    // Answers a call that reached a method of the peripheral's objects.
+    fn Answer(&self, call dbus.Message, interface String) own BleAnswer {
+        if interface == propertiesOf() return plainAnswer(self.propertyCall(call))
+        if call.Member == "GetManagedObjects" return plainAnswer(self.managedObjects(call))
+        if call.Member == "ReadValue" {
+            return plainAnswer(busservice.ShapedReply(call, bytesShape(self.value)))
+        }
+        if call.Member == "StartNotify" || call.Member == "StopNotify" {
+            self.notifies = call.Member == "StartNotify"
+            return plainAnswer(dbus.NewReturn(call))
+        }
+        if call.Member == "WriteValue" {
+            return own BleAnswer { Reply = dbus.NewReturn(call) Write = writeOf(call) }
+        }
+        plainAnswer(dbus.NewReturn(call))
+    }
+
+    // Keeps the presence phones read, and returns the signal that tells
+    // the phones that asked to be told.
+    fn SetPresence(&self, value bytes.Bytes) Option<own dbus.Message> {
+        self.value = copiedBytes(value)
+        if !self.notifies return .None
+        var changed = busservice.NoValues()
+        changed.Shaped("Value", bytesShape(value))
+        .Some(busservice.ChangedSignal(blePresence(), gattCharacteristic(), changed))
+    }
+
+    // Starts announcing the Core: returns the first call to send to
+    // BlueZ, whose reply goes to `Answered`.
+    fn Begin(&self) own dbus.Message {
+        self.stage = 1
+        dbus.NewMethodCall(bluez(), "/", objectManager(), "GetManagedObjects")
+    }
+
+    // Tells whether a reply is one starting waits for.
+    fn Waiting(self) bool {
+        self.stage >= 1 && self.stage <= 3
+    }
+
+    // Takes the reply BlueZ gave to the last call starting sent, and
+    // returns what comes next.
+    fn Answered(&self, reply dbus.Message) own BleStep {
+        if self.stage == 1 {
+            const adapter = adapterIn(reply)
+            if adapter == "" {
+                self.stage = 0
+                return bleStep(.None, false, NoAdapter())
+            }
+            self.found = text.Copy(adapter)
+            self.stage = 2
+            var register = dbus.NewMethodCall(
+                bluez(),
+                adapter,
+                "org.bluez.GattManager1",
+                "RegisterApplication"
+            )
+            withEmptyOptions(&register, BleRoot())
+            return bleStep(.Some(register), false, "")
+        }
+        if reply.IsFailure() {
+            const failure = busservice.ErrorText(reply)
+            const undo = self.stage == 3
+            self.stage = 0
+            if !undo return bleStep(.None, false, failure)
+            var unregister = dbus.NewMethodCall(
+                bluez(),
+                self.found,
+                "org.bluez.GattManager1",
+                "UnregisterApplication"
+            )
+            withPath(&unregister, BleRoot())
+            return bleStep(.Some(unregister), false, failure)
+        }
+        if self.stage == 2 {
+            self.stage = 3
+            var advertise = dbus.NewMethodCall(
+                bluez(),
+                self.found,
+                "org.bluez.LEAdvertisingManager1",
+                "RegisterAdvertisement"
+            )
+            withEmptyOptions(&advertise, BleAdvert())
+            return bleStep(.Some(advertise), false, "")
+        }
+        self.stage = 4
+        self.adapter = text.Copy(self.found)
+        bleStep(.None, true, "")
+    }
+
+    // Returns the calls that take the Core off BlueZ, in order, once it
+    // was announced; their replies need no reading.
+    fn Stop(&self) own collections.Queue<own dbus.Message> {
+        var out = collections.NewQueue<own dbus.Message>()
+        if self.adapter == "" return out
+        var advert = dbus.NewMethodCall(
+            bluez(),
+            self.adapter,
+            "org.bluez.LEAdvertisingManager1",
+            "UnregisterAdvertisement"
+        )
+        withPath(&advert, BleAdvert())
+        out.Enqueue($advert)
+        var application = dbus.NewMethodCall(
+            bluez(),
+            self.adapter,
+            "org.bluez.GattManager1",
+            "UnregisterApplication"
+        )
+        withPath(&application, BleRoot())
+        out.Enqueue($application)
+        self.adapter = ""
+        self.stage = 0
+        out
+    }
+}
+
+// Makes the peripheral of a Core with a name.
+fn NewPeripheral(name String) own Peripheral {
+    own Peripheral {
+        name = text.Copy(name)
+        adapter = ""
+        value = bytes.FromText("")
+        notifies = false
+        stage = 0
+        found = ""
+    }
+}
+
+fn withPath(&call dbus.Message, path String) void {
+    const created = dbus.NewEncoder()
+    match created {
+        Some(encoder): {
+            var body = encoder
+            body.ObjectPath(path)
+            // A call without its argument is refused by BlueZ.
+            discard call.SetArguments("o", $body)
+        }
+        None: {}
+    }
+}
+
+fn withEmptyOptions(&call dbus.Message, path String) void {
+    const created = dbus.NewEncoder()
+    match created {
+        Some(encoder): {
+            var body = encoder
+            body.ObjectPath(path)
+            const none = body.BeginArray(8)
+            body.EndArray(none)
+            // A call without its arguments is refused by BlueZ.
+            discard call.SetArguments("oa{sv}", $body)
+        }
+        None: {}
+    }
+}
+
+// Returns the first adapter, by path, that can serve GATT and advertise,
+// from BlueZ's GetManagedObjects reply; nothing when there is none.
+fn adapterIn(reply dbus.Message) String {
+    if reply.IsFailure() || reply.Signature != "a{oa{sa{sv}}}" return ""
+    const arguments = reply.Arguments()
+    var reader = match arguments {
+        Some(found): found
+        None: {
+            return ""
+        }
+    }
+    var best = ""
+    const end = reader.BeginArray(8)
+    while reader.More(end) && !reader.Failed() {
+        reader.BeginStruct()
+        const path = reader.ObjectPath()
+        var gatt = false
+        var advertising = false
+        const inner = reader.BeginArray(8)
+        while reader.More(inner) && !reader.Failed() {
+            reader.BeginStruct()
+            const interface = reader.String()
+            reader.Skip("a{sv}")
+            if interface == "org.bluez.GattManager1" {
+                gatt = true
+            }
+            if interface == "org.bluez.LEAdvertisingManager1" {
+                advertising = true
+            }
+        }
+        if gatt && advertising && (best == "" || text.Compare(path, best) < 0) {
+            best = text.Copy(path)
+        }
+    }
+    if reader.Failed() return ""
+    best
+}
+
+fn writeOf(call dbus.Message) Option<own BleWrite> {
+    const arguments = call.Arguments()
+    var reader = match arguments {
+        Some(found): found
+        None: {
+            return .None
+        }
+    }
+    const size = reader.BeginArray(1)
+    var builder = match bytes.NewBuilder(134217728) {
+        Ok(found): found
+        Err(error): {
+            return .None
+        }
+    }
+    while reader.More(size) && !reader.Failed() {
+        match builder.WriteByte(u64.From(reader.Byte())) {
+            Ok: {}
+            Err(error): {
+                return .None
+            }
+        }
+    }
+    const written = match builder.Finish() {
+        Ok(found): found
+        Err(error): {
+            return .None
+        }
+    }
+    var device = ""
+    const options = reader.BeginArray(8)
+    while reader.More(options) && !reader.Failed() {
+        reader.BeginStruct()
+        const key = reader.String()
+        const kind = reader.Signature()
+        if key == "device" && kind == "o" {
+            device = reader.ObjectPath()
+            continue
+        }
+        reader.Skip(kind)
+    }
+    if reader.Failed() return .None
+    .Some(own BleWrite { Device = device Value = written })
+}
