@@ -1,0 +1,290 @@
+package sinty.core
+
+import reals
+import std.collections
+import std.text
+import texts
+
+// Names the edge of a screen the pointer crosses to reach the other
+// desktop.
+enum EdgeSide {
+    // The left edge.
+    Left
+    // The right edge.
+    Right
+    // The top edge.
+    Top
+    // The bottom edge.
+    Bottom
+}
+
+fn wheelStep() f64 {
+    15.0
+}
+
+// What a move of the shared pointer gave: the events to send, and
+// whether it came back over the edge and where along it.
+struct PointerMove {
+    // Holds the events to send.
+    Events own collections.Queue<InputEvent>
+    // Tells whether the pointer came back.
+    Back bool
+    // Holds how far along the edge it came back, in the edge's units.
+    Position f64
+}
+
+// The pointer while it is on the other desktop: where it is, in that
+// desktop's pixels, and what it holds down there.
+struct SharePointer {
+    // Holds the edge it crossed.
+    Side EdgeSide
+    // Holds the width of the other desktop.
+    W f64
+    // Holds the height of the other desktop.
+    H f64
+    // Holds the length of the edge on this side.
+    Length f64
+    x f64
+    y f64
+    active bool
+    keys texts.List
+    buttons texts.List
+    smoothX f64
+    smoothY f64
+
+    // Tells whether the pointer is on the other desktop.
+    fn Active(self) bool {
+        self.active
+    }
+
+    // Takes the new size of the other desktop, keeping the pointer at the
+    // same place in it.
+    fn Resize(&self, width f64, height f64) void {
+        if width == self.W && height == self.H return
+        if self.W > 1.0 && self.H > 1.0 {
+            self.x = self.x / (self.W - 1.0) * (width - 1.0)
+            self.y = self.y / (self.H - 1.0) * (height - 1.0)
+        }
+        self.W = width
+        self.H = height
+    }
+
+    // Brings the pointer onto the other desktop at a fraction of the edge
+    // it crosses.
+    fn Enter(&self, fraction f64) own collections.Queue<InputEvent> {
+        const along = reals.Clamped(fraction, 0.0, 1.0)
+        match self.Side {
+            Right: {
+                self.x = 0.0
+                self.y = along * (self.H - 1.0)
+            }
+            Left: {
+                self.x = self.W - 1.0
+                self.y = along * (self.H - 1.0)
+            }
+            Top: {
+                self.x = along * (self.W - 1.0)
+                self.y = self.H - 1.0
+            }
+            Bottom: {
+                self.x = along * (self.W - 1.0)
+                self.y = 0.0
+            }
+        }
+        self.active = true
+        self.keys = texts.NewList()
+        self.buttons = texts.NewList()
+        self.smoothX = 0.0
+        self.smoothY = 0.0
+        var out = collections.NewQueue<InputEvent>()
+        out.Enqueue(self.motion())
+        out
+    }
+
+    fn crossedBack(self) bool {
+        match self.Side {
+            Right: self.x < 0.0
+            Left: self.x > self.W - 1.0
+            Top: self.y > self.H - 1.0
+            Bottom: self.y < 0.0
+        }
+    }
+
+    // Moves the pointer; past the edge it crossed, it comes back.
+    fn Move(&self, dx f64, dy f64) own PointerMove {
+        var out = collections.NewQueue<InputEvent>()
+        if !self.active {
+            return own PointerMove { Events = out Back = false Position = 0.0 }
+        }
+        self.x += dx
+        self.y += dy
+        const back = self.crossedBack()
+        self.x = reals.Smaller(reals.Larger(self.x, 0.0), self.W - 1.0)
+        self.y = reals.Smaller(reals.Larger(self.y, 0.0), self.H - 1.0)
+        if back {
+            var along = self.y / reals.Larger(self.H - 1.0, 1.0)
+            if isAcross(self.Side) {
+                along = self.x / reals.Larger(self.W - 1.0, 1.0)
+            }
+            return own PointerMove {
+                Events = self.Leave()
+                Back = true
+                Position = along * self.Length
+            }
+        }
+        out.Enqueue(self.motion())
+        own PointerMove { Events = out Back = false Position = 0.0 }
+    }
+
+    // Presses or releases a button; nothing is sent when it is already so.
+    fn Button(&self, code u32, pressed bool) own collections.Queue<InputEvent> {
+        var out = collections.NewQueue<InputEvent>()
+        const name = texts.FormatUnsigned(u64.From(code), 10)
+        if !self.active || self.buttons.Contains(name) == pressed return out
+        self.buttons = heldWith(self.buttons, name, pressed)
+        out.Enqueue(InputEvent {
+            Kind = .Button
+            Code = code
+            Value = flagOf(pressed)
+            X = 0
+            Y = 0
+        })
+        out
+    }
+
+    // Presses or releases a key; a key pressed before the crossing is not
+    // released here.
+    fn Key(&self, code u32, pressed bool) own collections.Queue<InputEvent> {
+        var out = collections.NewQueue<InputEvent>()
+        const name = texts.FormatUnsigned(u64.From(code), 10)
+        if !self.active || (!pressed && !self.keys.Contains(name)) return out
+        self.keys = heldWith(self.keys, name, pressed)
+        out.Enqueue(InputEvent { Kind = .Key Code = code Value = flagOf(pressed) X = 0 Y = 0 })
+        out
+    }
+
+    // Turns the wheel: by clicks when the axis gives them, otherwise by
+    // gathering smooth scrolling into whole steps.
+    fn Axis(&self, axis u32, value f64, discrete i32) own collections.Queue<InputEvent> {
+        var out = collections.NewQueue<InputEvent>()
+        if !self.active || axis > 1 return out
+        var steps = discrete
+        if steps == 0 {
+            var gathered = self.smoothX
+            if axis == 1 {
+                gathered = self.smoothY
+            }
+            gathered += value / wheelStep()
+            const whole = i32.From(reals.Whole(gathered)) else {
+                return out
+            }
+            steps = whole
+            gathered -= reals.Of(i64.From(whole))
+            if axis == 1 {
+                self.smoothY = gathered
+            }
+            if axis == 0 {
+                self.smoothX = gathered
+            }
+        }
+        if steps == 0 return out
+        out.Enqueue(InputEvent { Kind = .Wheel Code = axis Value = steps X = 0 Y = 0 })
+        out
+    }
+
+    // Tells whether a button is held down on the other desktop.
+    fn Held(self, code u32) bool {
+        self.buttons.Contains(texts.FormatUnsigned(u64.From(code), 10))
+    }
+
+    // Takes a button as held, as it was when the pointer crossed.
+    fn Assume(&self, code u32) void {
+        if !self.active return
+        self.buttons = heldWith(self.buttons, texts.FormatUnsigned(u64.From(code), 10), true)
+    }
+
+    // Takes the pointer off the other desktop, releasing every key and
+    // button it holds there.
+    fn Leave(&self) own collections.Queue<InputEvent> {
+        var out = collections.NewQueue<InputEvent>()
+        if !self.active return out
+        self.active = false
+        releaseAll(&out, self.keys, .Key)
+        releaseAll(&out, self.buttons, .Button)
+        out
+    }
+
+    fn motion(self) InputEvent {
+        InputEvent {
+            Kind = .Motion
+            Code = 0
+            Value = 0
+            X = scaled(self.x, self.W)
+            Y = scaled(self.y, self.H)
+        }
+    }
+}
+
+// Makes the pointer for an edge of a length, before it knows the size
+// of the other desktop.
+fn NewSharePointer(side EdgeSide, length f64) SharePointer {
+    SharePointer {
+        Side = side
+        W = 0.0
+        H = 0.0
+        Length = length
+        x = 0.0
+        y = 0.0
+        active = false
+        keys = texts.NewList()
+        buttons = texts.NewList()
+        smoothX = 0.0
+        smoothY = 0.0
+    }
+}
+
+fn isAcross(side EdgeSide) bool {
+    match side {
+        Top: true
+        Bottom: true
+        Left: false
+        Right: false
+    }
+}
+
+fn heldWith(held texts.List, name String, down bool) texts.List {
+    const without = held.Without(name)
+    if !down return without
+    var out = without
+    out.Append(text.Copy(name))
+    out
+}
+
+fn releaseAll(&out collections.Queue<InputEvent>, held texts.List, kind InputKind) void {
+    var index = 0
+    while index < held.Len() {
+        const parsed = texts.ParseUnsigned(held.At(index), 10, 32) else {
+            index += 1
+            continue
+        }
+        index += 1
+        const code = u32.From(parsed) else {
+            continue
+        }
+        out.Enqueue(InputEvent { Kind = kind Code = code Value = 0 X = 0 Y = 0 })
+    }
+}
+
+fn flagOf(on bool) i32 {
+    if on return 1
+    0
+}
+
+fn scaled(value f64, size f64) u16 {
+    if size <= 1.0 return 0
+    const whole = reals.Whole(reals.Rounded(value / (size - 1.0) * 65535.0))
+    const narrow = u16.From(whole) else {
+        return 0
+    }
+    narrow
+}

@@ -1,0 +1,91 @@
+package sinty.core
+
+import std.collections
+
+fn sharedPointer(side EdgeSide, width f64, height f64, length f64) SharePointer {
+    var out = NewSharePointer(side, length)
+    out.W = width
+    out.H = height
+    out
+}
+
+fn only(&events collections.Queue<InputEvent>) Result<InputEvent, String> {
+    if events.Len() != 1 return .Err("not one event")
+    match events.Dequeue() {
+        Some(found): .Ok(found)
+        None: .Err("no event")
+    }
+}
+
+test "crossing right enters on the left of the other desktop" {
+    var pointer = sharedPointer(.Right, 1921.0, 1081.0, 720.0)
+    var entering = pointer.Enter(0.5)
+    const entered = only(&entering) else {
+        panic("enter")
+    }
+    expect(inputKindNumber(entered.Kind) == 1 && entered.X == 0 && entered.Y == 32768)
+    var moved = pointer.Move(960.0, 0.0)
+    expect(!moved.Back)
+    const first = only(&moved.Events) else {
+        panic("move")
+    }
+    expect(first.X == 32768)
+    var clamped = pointer.Move(5000.0, -5000.0)
+    expect(!clamped.Back)
+    const corner = only(&clamped.Events) else {
+        panic("clamped")
+    }
+    expect(corner.X == 65535 && corner.Y == 0)
+}
+
+test "coming back releases held input and keeps the place along the edge" {
+    var pointer = sharedPointer(.Right, 1001.0, 501.0, 1000.0)
+    discard pointer.Enter(0.0)
+    discard pointer.Move(0.0, 125.0)
+    discard pointer.Key(42, true)
+    discard pointer.Button(272, true)
+    expect(pointer.Key(30, false).Len() == 0)
+    var back = pointer.Move(-1.0, 0.0)
+    expect(back.Back && back.Position == 250.0 && !pointer.Active())
+    expect(back.Events.Len() == 2)
+    while true {
+        const next = back.Events.Dequeue()
+        match next {
+            Some(event): expect(event.Value == 0)
+            None: {
+                break
+            }
+        }
+    }
+}
+
+fn comesBack(side EdgeSide, dx f64, dy f64) bool {
+    var pointer = sharedPointer(side, 100.0, 100.0, 100.0)
+    discard pointer.Enter(0.5)
+    if pointer.Move(0.0 - dx, 0.0 - dy).Back return false
+    discard pointer.Move(dx, dy)
+    pointer.Move(dx * 2.0, dy * 2.0).Back
+}
+
+test "every side comes back the way it came" {
+    expect(comesBack(.Right, -1.0, 0.0))
+    expect(comesBack(.Left, 1.0, 0.0))
+    expect(comesBack(.Top, 0.0, 1.0))
+    expect(comesBack(.Bottom, 0.0, -1.0))
+}
+
+test "smooth scrolling becomes wheel steps" {
+    var pointer = sharedPointer(.Right, 10.0, 10.0, 10.0)
+    discard pointer.Enter(0.0)
+    expect(pointer.Axis(0, 10.0, 0).Len() == 0)
+    var stepped = pointer.Axis(0, 10.0, 0)
+    const step = only(&stepped) else {
+        panic("step")
+    }
+    expect(inputKindNumber(step.Kind) == 3 && step.Code == 0 && step.Value == 1)
+    var clicked = pointer.Axis(1, 0.0, -2)
+    const clicks = only(&clicked) else {
+        panic("clicks")
+    }
+    expect(clicks.Value == -2 && clicks.Code == 1)
+}

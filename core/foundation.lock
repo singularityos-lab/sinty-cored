@@ -7,6 +7,7 @@ package gofiles 0.1.1 sha256:80293e5f1d101876e25f6c6636f48a0419c6fc2ff4b9e527dc4
 package gojson 0.1.0 sha256:cb7c8f5094976b932aa35a3ab81e48391c149270b9352836d8fead03a870dd22 registry foundation
 package linux 0.1.37 sha256:119dfec5647a9a86fa9841bb33919a8270c6c9b58c0167c0d1c782c97608d826 registry foundation
 package pixels 0.1.0 sha256:2363fcb54287616b71c1f478d40c81677a398340e39233da304af5116f5d94a3 registry foundation
+package reals 0.1.1 sha256:c799a05e53ee0c1b6caf7c4649a785cc136742355e4d8355a907bf138cb38729 registry foundation
 package recoverycode 0.1.0 sha256:87a195f9a034200a00621b64d98c067a2e10b218796dcc898f2650758f98a5d0 registry foundation
 package sintytpm 0.1.1 sha256:8d4c3d7e512d7baa05e730a759944cfb08c4c34e16c5f8e1e3498934afe31b8e registry foundation
 package texts 0.1.9 sha256:8f044f3feb498baadd5580f290e4e779ba99f6a2cadf881648b786bbd4f8a5c3 registry foundation
@@ -24,6 +25,7 @@ edge sinty.core gofiles
 edge sinty.core gojson
 edge sinty.core linux
 edge sinty.core pixels
+edge sinty.core reals
 edge sinty.core recoverycode
 edge sinty.core sintytpm
 edge sinty.core texts
