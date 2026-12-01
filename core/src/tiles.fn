@@ -1,0 +1,422 @@
+package sinty.core
+
+import flate
+import pixels
+import std.bytes
+
+// Returns the side of a tile in pixels.
+fn TileSize() u32 {
+    64
+}
+
+fn tileMagic() u64 {
+    84
+}
+
+fn tileVersion() u64 {
+    1
+}
+
+fn tileSplit() u64 {
+    2
+}
+
+fn tileFull() u64 {
+    1
+}
+
+fn partTiles() u64 {
+    24
+}
+
+fn maxParts() u64 {
+    32
+}
+
+fn badFrame() String {
+    "damaged video frame"
+}
+
+fn smallest(left u64, right u64) u64 {
+    if left < right return left
+    right
+}
+
+fn putBig16(&out bytes.Builder, value u64) Result<void, String> {
+    out.WriteByte((value >> 8) & 255) else {
+        return .Err("out of memory")
+    }
+    out.WriteByte(value & 255) else {
+        return .Err("out of memory")
+    }
+    .Ok
+}
+
+fn big16At(data bytes.Bytes, at u64) u64 {
+    const high = data.At(at) else {
+        return 0
+    }
+    const low = data.At(at + 1) else {
+        return 0
+    }
+    (high << 8) | low
+}
+
+fn squeezed(
+    surface pixels.Surface,
+    tiles pixels.Tiles,
+    from u64,
+    to u64
+) Result<own bytes.Bytes, String> {
+    const rows = surface.TileRows(tiles, from, to) else error {
+        return .Err(pixels.Describe(error))
+    }
+    const packed = flate.Compress(.Raw, flate.BestSpeed(), rows) else error {
+        return .Err(flate.Describe(error))
+    }
+    .Ok(packed)
+}
+
+fn tileHeader(
+    &head bytes.Builder,
+    current pixels.Surface,
+    full bool,
+    tiles pixels.Tiles,
+    parts u64
+) Result<void, String> {
+    var version = tileVersion()
+    if parts > 1 {
+        version = tileSplit()
+    }
+    var flag u64 = 0
+    if full {
+        flag = tileFull()
+    }
+    const coordinates = tiles.Encoded() else error {
+        return .Err(pixels.Describe(error))
+    }
+    head.WriteByte(tileMagic()) else {
+        return .Err("out of memory")
+    }
+    head.WriteByte(version) else {
+        return .Err("out of memory")
+    }
+    putBig16(&head, u64.From(current.Width())) else reason {
+        return .Err(reason)
+    }
+    putBig16(&head, u64.From(current.Height())) else reason {
+        return .Err(reason)
+    }
+    head.WriteByte(flag) else {
+        return .Err("out of memory")
+    }
+    putBig32(&head, tiles.Len()) else {
+        return .Err("out of memory")
+    }
+    head.Write(coordinates) else {
+        return .Err("out of memory")
+    }
+    .Ok
+}
+
+fn tileStreams(
+    &head bytes.Builder,
+    current pixels.Surface,
+    tiles pixels.Tiles,
+    parts u64
+) Result<own bytes.Bytes, String> {
+    const count = tiles.Len()
+    if parts <= 1 return squeezed(current, tiles, 0, count)
+    head.WriteByte(parts) else {
+        return .Err("out of memory")
+    }
+    var streams = bytes.FromText("")
+    var part u64 = 0
+    while part < parts {
+        const low = part * count / parts
+        const high = (part + 1) * count / parts
+        const body = squeezed(current, tiles, low, high) else reason {
+            return .Err(reason)
+        }
+        putBig32(&head, lengthOf(body)) else {
+            return .Err("out of memory")
+        }
+        const longer = Joined(streams, body) else {
+            return .Err("out of memory")
+        }
+        streams = longer
+        part += 1
+    }
+    .Ok(streams)
+}
+
+// A frame the encoder made and how many tiles it carries; no message
+// when nothing changed.
+struct EncodedFrame {
+    // Holds the message, empty when nothing changed.
+    Message own bytes.Bytes
+    // Counts the tiles in it.
+    Tiles u64
+}
+
+// Turns captured screens into video messages that carry only the 64-pixel
+// tiles that changed since the last one, deflated, in up to `Parts`
+// streams that can be inflated side by side.
+struct TileEncoder {
+    // Holds how many streams a large frame may be split into.
+    Parts u64
+    previous own pixels.Surface
+    fresh bool
+
+    // Makes the next frame carry the whole screen.
+    fn Reset(&self) void {
+        self.fresh = false
+    }
+
+    fn listed(
+        self,
+        current pixels.Surface,
+        full bool
+    ) Result<own pixels.Tiles, pixels.Error> {
+        if full return current.AllTiles(TileSize())
+        current.ChangedTiles(self.previous, TileSize())
+    }
+
+    // Encodes a screen against the last one encoded.
+    fn Encode(&self, current pixels.Surface) Result<own EncodedFrame, String> {
+        const full = !self.fresh || self.previous.Width() != current.Width() ||
+            self.previous.Height() != current.Height()
+        if full {
+            const blank = pixels.NewSurface(current.Width(), current.Height()) else e {
+                return .Err(pixels.Describe(e))
+            }
+            self.previous = blank
+            self.fresh = true
+        }
+        const tiles = self.listed(current, full) else error {
+            return .Err(pixels.Describe(error))
+        }
+        const count = tiles.Len()
+        if count == 0 {
+            return .Ok(own EncodedFrame { Message = bytes.FromText("") Tiles = 0 })
+        }
+        const parts = smallest(smallest(self.Parts, count / partTiles()), maxParts())
+        const made = bytes.NewBuilder(count * 4 + parts * 4 + 12) else {
+            return .Err("out of memory")
+        }
+        var head = made
+        tileHeader(&head, current, full, tiles, parts) else reason {
+            return .Err(reason)
+        }
+        const streams = tileStreams(&head, current, tiles, parts) else reason {
+            return .Err(reason)
+        }
+        const start = head.Finish() else {
+            return .Err("out of memory")
+        }
+        const whole = Joined(start, streams) else {
+            return .Err("out of memory")
+        }
+        self.previous.CopyFrom(current) else error {
+            return .Err(pixels.Describe(error))
+        }
+        .Ok(own EncodedFrame { Message = whole Tiles = count })
+    }
+}
+
+// Makes an encoder that may split a frame into `parts` streams.
+fn NewTileEncoder(parts u64) Result<own TileEncoder, String> {
+    const blank = pixels.NewSurface(1, 1) else error {
+        return .Err(pixels.Describe(error))
+    }
+    .Ok(own TileEncoder { Parts = parts previous = blank fresh = false })
+}
+
+struct tileHead {
+    version u64
+    width u64
+    height u64
+    full bool
+    count u64
+}
+
+fn tileHeadOf(message bytes.Bytes) Result<tileHead, String> {
+    const size = lengthOf(message)
+    if size < 11 return .Err(badFrame())
+    const magic = message.At(0) else {
+        return .Err(badFrame())
+    }
+    const version = message.At(1) else {
+        return .Err(badFrame())
+    }
+    if magic != tileMagic() return .Err(badFrame())
+    if version != tileVersion() && version != tileSplit() {
+        return .Err(badFrame())
+    }
+    const flag = message.At(6) else {
+        return .Err(badFrame())
+    }
+    const head = tileHead {
+        version = version
+        width = big16At(message, 2)
+        height = big16At(message, 4)
+        full = (flag & tileFull()) != 0
+        count = big32At(message, 7)
+    }
+    if head.width == 0 || head.height == 0 || head.count == 0 {
+        return .Err(badFrame())
+    }
+    if head.count * 4 + 11 > size return .Err(badFrame())
+    .Ok(head)
+}
+
+fn tilesIn(message bytes.Bytes, head tileHead) Result<own pixels.Tiles, String> {
+    const across = (head.width + 63) / 64
+    const down = (head.height + 63) / 64
+    if head.count > across * down return .Err(badFrame())
+    const coordinates = message.Slice(11, head.count * 4 + 11) else {
+        return .Err(badFrame())
+    }
+    const tiles = pixels.TilesOf(coordinates, TileSize()) else {
+        return .Err(badFrame())
+    }
+    var index u64 = 0
+    while index < head.count {
+        if tiles.X(index) >= across || tiles.Y(index) >= down {
+            return .Err(badFrame())
+        }
+        index += 1
+    }
+    .Ok(tiles)
+}
+
+// Cuts the body of a split frame into its streams and returns where each
+// one starts and ends, as big-endian 32-bit offsets into the body.
+fn streamBounds(body bytes.Bytes, count u64) Result<own bytes.Bytes, String> {
+    const size = lengthOf(body)
+    if size < 1 return .Err(badFrame())
+    const parts = body.At(0) else {
+        return .Err(badFrame())
+    }
+    if parts < 2 || parts > maxParts() || parts > count {
+        return .Err(badFrame())
+    }
+    if size < parts * 4 + 1 return .Err(badFrame())
+    var offset = parts * 4 + 1
+    const made = bytes.NewBuilder(parts * 8) else {
+        return .Err("out of memory")
+    }
+    var marks = made
+    var part u64 = 0
+    while part < parts {
+        const length = big32At(body, part * 4 + 1)
+        if length > size - offset return .Err(badFrame())
+        putBig32(&marks, offset) else {
+            return .Err("out of memory")
+        }
+        putBig32(&marks, offset + length) else {
+            return .Err("out of memory")
+        }
+        offset += length
+        part += 1
+    }
+    const finished = marks.Finish() else {
+        return .Err("out of memory")
+    }
+    .Ok(finished)
+}
+
+// Applies video messages to a picture of the remote screen.
+struct TileDecoder {
+    // Holds the screen as the messages drew it.
+    Screen own pixels.Surface
+    drawn bool
+
+    // Applies a message and returns the tiles it drew.
+    fn Decode(&self, message bytes.Bytes) Result<own pixels.Tiles, String> {
+        const head = tileHeadOf(message) else reason {
+            return .Err(reason)
+        }
+        const tiles = tilesIn(message, head) else reason {
+            return .Err(reason)
+        }
+        const body = message.Slice(head.count * 4 + 11, lengthOf(message)) else {
+            return .Err(badFrame())
+        }
+        var bounds = bytes.FromText("")
+        if head.version == tileSplit() {
+            const found = streamBounds(body, head.count) else reason {
+                return .Err(reason)
+            }
+            bounds = found
+        }
+        self.prepare(head) else reason {
+            return .Err(reason)
+        }
+        const parts = smallest(lengthOf(bounds) / 8, maxParts())
+        if parts == 0 {
+            if !self.inflate(body, tiles, 0, head.count) return .Err(badFrame())
+            return .Ok(tiles)
+        }
+        var failed = false
+        var part u64 = 0
+        while part < parts {
+            const from = big32At(bounds, part * 8)
+            const to = big32At(bounds, part * 8 + 4)
+            const stream = body.Slice(from, to) else {
+                return .Err(badFrame())
+            }
+            const low = part * head.count / parts
+            const high = (part + 1) * head.count / parts
+            if !self.inflate(stream, tiles, low, high) {
+                failed = true
+            }
+            part += 1
+        }
+        if failed return .Err(badFrame())
+        .Ok(tiles)
+    }
+
+    fn prepare(&self, head tileHead) Result<void, String> {
+        const sameSize = self.drawn &&
+            u64.From(self.Screen.Width()) == head.width &&
+            u64.From(self.Screen.Height()) == head.height
+        if !head.full && sameSize return .Ok
+        if !head.full return .Err(badFrame())
+        const wide = u32.From(head.width) else {
+            return .Err(badFrame())
+        }
+        const tall = u32.From(head.height) else {
+            return .Err(badFrame())
+        }
+        const blank = pixels.NewSurface(wide, tall) else error {
+            return .Err(pixels.Describe(error))
+        }
+        self.Screen = blank
+        self.drawn = true
+        .Ok
+    }
+
+    fn inflate(&self, stream bytes.Bytes, tiles pixels.Tiles, low u64, high u64) bool {
+        const wanted = self.Screen.TileBytes(tiles, low, high) else {
+            return false
+        }
+        const rows = flate.DecompressPrefix(.Raw, stream, wanted) else {
+            return false
+        }
+        if lengthOf(rows) != wanted return false
+        match self.Screen.PutTileRows(tiles, low, high, rows) {
+            Ok: true
+            Err(error): false
+        }
+    }
+}
+
+// Makes a decoder with no screen yet; its first message must carry the
+// whole screen.
+fn NewTileDecoder() Result<own TileDecoder, String> {
+    const blank = pixels.NewSurface(1, 1) else error {
+        return .Err(pixels.Describe(error))
+    }
+    .Ok(own TileDecoder { Screen = blank drawn = false })
+}

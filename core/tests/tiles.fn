@@ -1,0 +1,288 @@
+package sinty.core
+
+import gofiles
+import pixels
+import std.bytes
+import std.env
+import std.fs
+import std.text
+import texts
+
+struct tileStep {
+    name String
+    group String
+    width u64
+    height u64
+    pad u64
+    seed u64
+    flip bool
+    keep u64
+}
+
+fn tileFrame(step tileStep, seed u64) own bytes.Bytes {
+    const stride = step.width * 4 + step.pad
+    const size = stride * step.height
+    const made = bytes.NewBuilder(size) else {
+        panic("builder")
+    }
+    var out = made
+    var index u64 = 0
+    while index < size {
+        var value = ((index / 5) * 7 + seed * 131) % 251
+        if index < step.keep * stride {
+            value = ((index / 5) * 7 + 3 * 131) % 251
+        }
+        if step.flip && index == 70 * stride + 290 * 4 {
+            value = value ^ 255
+        }
+        // The builder was made with room for every byte.
+        discard out.WriteByte(value)
+        index += 1
+    }
+    const finished = out.Finish() else {
+        panic("finish")
+    }
+    finished
+}
+
+fn screenOf(step tileStep) own pixels.Surface {
+    const wide = u32.From(step.width) else {
+        panic("width")
+    }
+    const tall = u32.From(step.height) else {
+        panic("height")
+    }
+    const made = pixels.NewSurface(wide, tall) else error {
+        panic(pixels.Describe(error))
+    }
+    var screen = made
+    screen.Load(tileFrame(step, step.seed), step.width * 4 + step.pad) else e {
+        panic(pixels.Describe(e))
+    }
+    screen
+}
+
+fn tileSteps() texts.List {
+    var out = texts.NewList()
+    out.Append("one-first one 300 130 8 1 0 0")
+    out.Append("one-same one 300 130 8 1 0 0")
+    out.Append("one-pixel one 300 130 8 1 1 0")
+    out.Append("size-wide size 128 64 0 2 0 0")
+    out.Append("size-tall size 64 128 0 3 0 0")
+    out.Append("split-first split 640 512 16 3 0 0")
+    out.Append("split-second split 640 512 16 4 0 200")
+    out
+}
+
+fn stepOf(line String) tileStep {
+    const fields = texts.Fields(line)
+    tileStep {
+        name = text.Copy(fields.At(0))
+        group = text.Copy(fields.At(1))
+        width = numberIn(fields.At(2))
+        height = numberIn(fields.At(3))
+        pad = numberIn(fields.At(4))
+        seed = numberIn(fields.At(5))
+        flip = fields.At(6) == "1"
+        keep = numberIn(fields.At(7))
+    }
+}
+
+fn numberIn(value String) u64 {
+    const parsed = texts.ParseUnsigned(value, 10, 64) else {
+        panic("number")
+    }
+    parsed
+}
+
+fn goMessages() texts.List {
+    const content = fs.ReadTextSync("testdata/tiles.txt", 16777216) else {
+        panic("tiles.txt")
+    }
+    texts.Lines(content)
+}
+
+fn goMessage(lines texts.List, name String) own bytes.Bytes {
+    var index = 0
+    while index < lines.Len() {
+        const halves = texts.Cut(lines.At(index), " ")
+        index += 1
+        if halves.Before != name continue
+        const hex = text.Copy(halves.After)
+        const decoded = texts.FromHex(hex) else {
+            panic("hex")
+        }
+        return decoded
+    }
+    panic("no message " + name)
+}
+
+fn shown(decoder TileDecoder, screen pixels.Surface) bool {
+    const drawn = decoder.Screen.Pixels() else {
+        return false
+    }
+    const wanted = screen.Pixels() else {
+        return false
+    }
+    bytes.ConstantTimeEqual(drawn, wanted)
+}
+
+fn headOf(message bytes.Bytes, split bool) own bytes.Bytes {
+    const count = big32At(message, 7)
+    var size = count * 4 + 11
+    if split {
+        size += 1
+    }
+    const head = message.Slice(0, size) else {
+        panic("head")
+    }
+    head
+}
+
+test "frames match the Go encoder and decode both ways" {
+    const steps = tileSteps()
+    const lines = goMessages()
+    var made = ""
+    var group = ""
+    const madeEncoder = NewTileEncoder(0) else reason {
+        panic(reason)
+    }
+    var encoder = madeEncoder
+    const madeFromGo = NewTileDecoder() else reason {
+        panic(reason)
+    }
+    var fromGo = madeFromGo
+    const madeFromUs = NewTileDecoder() else reason {
+        panic(reason)
+    }
+    var fromUs = madeFromUs
+    var index = 0
+    while index < steps.Len() {
+        const step = stepOf(steps.At(index))
+        index += 1
+        if step.group != group {
+            group = text.Copy(step.group)
+            var parts u64 = 0
+            if group == "split" {
+                parts = 8
+            }
+            const fresh = NewTileEncoder(parts) else reason {
+                panic(reason)
+            }
+            encoder = fresh
+            const one = NewTileDecoder() else reason {
+                panic(reason)
+            }
+            fromGo = one
+            const other = NewTileDecoder() else reason {
+                panic(reason)
+            }
+            fromUs = other
+        }
+        const screen = screenOf(step)
+        const ours = encoder.Encode(screen) else reason {
+            panic(reason)
+        }
+        const theirs = goMessage(lines, step.name)
+        made += step.name + " " + texts.Hex(ours.Message) + "\n"
+        if lengthOf(theirs) == 0 {
+            expect(lengthOf(ours.Message) == 0 && ours.Tiles == 0)
+            continue
+        }
+        const split = group == "split"
+        expect(texts.Hex(headOf(ours.Message, split)) == texts.Hex(headOf(theirs, split)))
+        const fromTheirs = fromGo.Decode(theirs) else reason {
+            panic(step.name + ": " + reason)
+        }
+        expect(fromTheirs.Len() == ours.Tiles)
+        expect(shown(fromGo, screen))
+        const drawn = fromUs.Decode(ours.Message) else reason {
+            panic(step.name + ": " + reason)
+        }
+        expect(drawn.Len() == ours.Tiles)
+        expect(shown(fromUs, screen))
+    }
+    match env.Get("TILES_OUT") {
+        Ok(found): match found {
+            Some(path): {
+                gofiles.WriteFileMode(path, bytes.FromText(made), 420) else reason {
+                    panic(reason)
+                }
+            }
+            None: {}
+        }
+        Err(error): {}
+    }
+}
+
+test "damaged frames are refused" {
+    const madeEncoder = NewTileEncoder(0) else reason {
+        panic(reason)
+    }
+    var encoder = madeEncoder
+    const step = stepOf("bad bad 128 128 0 4 0 0")
+    const made = encoder.Encode(screenOf(step)) else reason {
+        panic(reason)
+    }
+    const message = copiedBytes(made.Message)
+    const short = message.Slice(0, 20) else {
+        panic("slice")
+    }
+    const tail = message.Slice(15, lengthOf(message)) else {
+        panic("slice")
+    }
+    const start = texts.FromHex("5401008000800100000009000900090009") else {
+        panic("hex")
+    }
+    const far = Joined(start, tail) else {
+        panic("join")
+    }
+    const rest = message.Slice(1, lengthOf(message)) else {
+        panic("slice")
+    }
+    const wrong = Joined(bytes.FromText("X"), rest) else {
+        panic("join")
+    }
+    var damaged = texts.NewList()
+    damaged.Append(texts.Hex(short))
+    damaged.Append(texts.Hex(far))
+    damaged.Append(texts.Hex(wrong))
+    var index = 0
+    while index < damaged.Len() {
+        const bad = texts.FromHex(damaged.At(index)) else {
+            panic("hex")
+        }
+        index += 1
+        const madeDecoder = NewTileDecoder() else reason {
+            panic(reason)
+        }
+        var decoder = madeDecoder
+        match decoder.Decode(bad) {
+            Ok(drawn): panic("a damaged frame was accepted")
+            Err(reason): expect(reason == "damaged video frame")
+        }
+    }
+    const head = message.Slice(0, 6) else {
+        panic("slice")
+    }
+    const after = message.Slice(7, lengthOf(message)) else {
+        panic("slice")
+    }
+    const zero = texts.FromHex("00") else {
+        panic("hex")
+    }
+    const partial = Joined(head, zero) else {
+        panic("join")
+    }
+    const delta = Joined(partial, after) else {
+        panic("join")
+    }
+    const madeDecoder = NewTileDecoder() else reason {
+        panic(reason)
+    }
+    var decoder = madeDecoder
+    match decoder.Decode(delta) {
+        Ok(drawn): panic("a partial frame was applied to an empty screen")
+        Err(reason): {}
+    }
+}
