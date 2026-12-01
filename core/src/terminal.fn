@@ -411,8 +411,8 @@ fn NewScreenView($decoders Option<own ScreenDecoders>) Result<own ScreenView, St
 
 fn decodersPresent(decoders Option<own ScreenDecoders>) bool {
     match decoders {
-        Some(found): true
         None: false
+        _: true
     }
 }
 

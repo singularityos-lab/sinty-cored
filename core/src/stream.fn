@@ -526,8 +526,8 @@ struct StreamSender {
 
 fn hardwarePresent(hardware Option<own StreamHardware>) bool {
     match hardware {
-        Some(found): true
         None: false
+        _: true
     }
 }
 
