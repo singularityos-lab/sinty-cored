@@ -1,0 +1,336 @@
+package sinty.core
+
+import linux
+import std.bytes
+import std.collections
+import std.text
+import texts
+import wayland
+
+// Says the compositor shares no clipboard with programs like this one.
+fn WaylandNoClipboard() String {
+    "the desktop does not share its clipboard"
+}
+
+struct clipOffer {
+    id u32
+    mimes texts.List
+}
+
+// The clipboard of the desktop, read and set through the data control
+// protocol. Reads run as captures do: `StartRead`, then `Dispatch`
+// whenever `Descriptor` is ready and `Expire` at `ReadDeadline`, until
+// `TakeRead` returns what came.
+struct WaylandClipboard {
+    link own wlLink
+    manager u32
+    device u32
+    offers own collections.Queue<clipOffer>
+    current u32
+    primary u32
+    source u32
+    changed bool
+    transfer own wlTransfer
+
+    // Returns the descriptor to watch: ready when the compositor sent
+    // something or a transfer can go on.
+    fn Descriptor(self) i32 {
+        self.link.poller.Descriptor()
+    }
+
+    // Tells whether the selection changed since the last call.
+    fn TakeChanged(&self) bool {
+        const was = self.changed
+        self.changed = false
+        was
+    }
+
+    fn mimesOf(&self, offer u32) texts.List {
+        var out = texts.NewList()
+        var count = self.offers.Len()
+        while count > 0 {
+            count -= 1
+            match self.offers.Dequeue() {
+                Some(entry): {
+                    if entry.id == offer {
+                        out = copiedList(entry.mimes)
+                    }
+                    self.offers.Enqueue($entry)
+                }
+                None: {}
+            }
+        }
+        out
+    }
+
+    fn addMime(&self, offer u32, mime String) void {
+        var count = self.offers.Len()
+        while count > 0 {
+            count -= 1
+            match self.offers.Dequeue() {
+                Some(entry): {
+                    var kept = entry
+                    if kept.id == offer {
+                        kept.mimes.Append(text.Copy(mime))
+                    }
+                    self.offers.Enqueue($kept)
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn knows(&self, offer u32) bool {
+        var found = false
+        var count = self.offers.Len()
+        while count > 0 {
+            count -= 1
+            match self.offers.Dequeue() {
+                Some(entry): {
+                    found = found || entry.id == offer
+                    self.offers.Enqueue($entry)
+                }
+                None: {}
+            }
+        }
+        found
+    }
+
+    fn dropOffer(&self, offer u32) void {
+        if offer == 0 return
+        if self.transfer.ReadsFrom(offer) {
+            self.transfer.Abort(&self.link)
+        }
+        self.link.sendEmpty(offer, 1)
+        var count = self.offers.Len()
+        while count > 0 {
+            count -= 1
+            match self.offers.Dequeue() {
+                Some(entry): {
+                    if entry.id != offer {
+                        self.offers.Enqueue($entry)
+                    }
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn handleAll(&self, $events own collections.Queue<wayland.Event>) void {
+        var listed = events
+        while listed.Len() > 0 {
+            match listed.Dequeue() {
+                Some(event): self.handle(event)
+                None: {}
+            }
+        }
+    }
+
+    fn handle(&self, event wayland.Event) void {
+        if self.link.absorb(event) return
+        var args = wayland.ArgsOf(event)
+        if event.Object == self.device {
+            self.deviceEvent(event.Opcode, &args)
+            return
+        }
+        if event.Object == self.source && self.source != 0 {
+            self.sourceEvent(event.Opcode, &args)
+            return
+        }
+        if event.Opcode == 0 && self.knows(event.Object) {
+            self.addMime(event.Object, args.Text())
+        }
+    }
+
+    fn deviceEvent(&self, opcode u16, &args wayland.Args) void {
+        if opcode == 2 return
+        const id = args.U32()
+        if args.Short return
+        if opcode == 0 {
+            self.offers.Enqueue(clipOffer { id = id mimes = texts.NewList() })
+            return
+        }
+        if opcode == 1 {
+            if self.current != id {
+                self.dropOffer(self.current)
+            }
+            self.current = id
+            self.changed = true
+            return
+        }
+        if opcode == 3 {
+            if self.primary != id {
+                self.dropOffer(self.primary)
+            }
+            self.primary = id
+        }
+    }
+
+    fn sourceEvent(&self, opcode u16, &args wayland.Args) void {
+        if opcode == 1 {
+            self.link.sendEmpty(self.source, 1)
+            self.source = 0
+            return
+        }
+        if opcode != 0 return
+        const mime = args.Text()
+        const descriptor = self.link.connection.TakeDescriptor()
+        self.transfer.Serve(&self.link, mime, descriptor)
+    }
+
+    // Takes the pastes that wait for an answer.
+    fn TakeRequests(&self) own collections.Queue<own ClipRequest> {
+        self.transfer.TakeRequests()
+    }
+
+    // Hands over the data a request asked for.
+    fn Answer(&self, token u64, data bytes.Bytes) void {
+        self.transfer.Answer(&self.link, token, data)
+    }
+
+    // Starts reading the selection; a read already running goes on.
+    fn StartRead(&self) void {
+        self.startWith(ChooseClip(self.mimesOf(self.current)))
+    }
+
+    fn startWith(&self, wants ClipWants) void {
+        const offer = self.current
+        self.transfer.Start(&self.link, offer, 0, wants)
+    }
+
+    // Tells whether a read is running.
+    fn Reading(self) bool {
+        self.transfer.Reading()
+    }
+
+    // Returns the moment the type being read gives up, on the monotonic
+    // clock in milliseconds.
+    fn ReadDeadline(self) Option<u64> {
+        self.transfer.ReadDeadline()
+    }
+
+    // Gives up on a type that did not arrive in time, as an empty one.
+    fn Expire(&self, now u64) void {
+        self.transfer.Expire(&self.link, now)
+    }
+
+    // Returns how the last read went, once it ended.
+    fn TakeRead(&self) Option<own ClipboardRead> {
+        self.transfer.TakeRead()
+    }
+
+    // Handles what is ready: events from the compositor, data of a read,
+    // room in a pipe a paste is written to.
+    fn Dispatch(&self) Result<void, String> {
+        var rounds = 0
+        while rounds < 64 {
+            rounds += 1
+            const ready = self.link.poller.Wait(0) else error {
+                return .Err(linux.Describe(error))
+            }
+            if ready.TimedOut break
+            if ready.Token != 1 {
+                discard self.transfer.Ready(&self.link, ready.Token)
+                continue
+            }
+            match self.link.read() {
+                Ok(events): self.handleAll($events)
+                Err(reason): {
+                    self.transfer.Abort(&self.link)
+                    return .Err(reason)
+                }
+            }
+        }
+        self.link.checked()
+    }
+
+    // Puts items on the clipboard, offered as `ClipOffers` lists them.
+    fn Set(&self, &items ClipItems) void {
+        if items.Len() == 0 return
+        const offers = ClipOffers(&items)
+        self.setOffering(&items, offers, 0)
+    }
+
+    // Puts items on the clipboard; what a program pastes from them comes
+    // as a `ClipRequest` with the provider, answered with `Answer`.
+    fn SetWith(&self, &items ClipItems, provider u64) void {
+        if items.Len() == 0 return
+        const offers = ClipOffers(&items)
+        self.setOffering(&items, offers, provider)
+    }
+
+    fn setOffering(&self, &items ClipItems, offers texts.List, provider u64) void {
+        if self.source != 0 {
+            self.link.sendEmpty(self.source, 1)
+        }
+        const made = self.link.NewId()
+        self.source = made
+        self.transfer.Offer(&items, provider)
+        var create = wayland.NewRequest(self.manager, 0)
+        create.U32(made)
+        self.link.send(&create)
+        var index = 0
+        while index < offers.Len() {
+            var offer = wayland.NewRequest(made, 0)
+            offer.Text(offers.At(index))
+            self.link.send(&offer)
+            index += 1
+        }
+        var selection = wayland.NewRequest(self.device, 0)
+        selection.U32(made)
+        self.link.send(&selection)
+    }
+
+    // Ends the connection and every transfer still running.
+    fn Close(&self) void {
+        self.transfer.Close(&self.link)
+        self.link.close()
+    }
+}
+
+// Opens the clipboard of the compositor behind a socket.
+fn OpenClipboard(socket String) Result<own WaylandClipboard, String> {
+    // Without it a paste whose reader left would end the daemon.
+    discard linux.IgnoreBrokenPipes()
+    const dialed = wlDial(socket) else reason {
+        return .Err(reason)
+    }
+    var link = dialed
+    var iface = "ext_data_control_manager_v1"
+    if !link.has(iface) {
+        iface = "zwlr_data_control_manager_v1"
+    }
+    if !link.has(iface) || !link.has("wl_seat") {
+        link.close()
+        return .Err(WaylandNoClipboard())
+    }
+    const transfer = newTransfer() else reason {
+        link.close()
+        return .Err(reason)
+    }
+    const manager = link.bind(iface, 1)
+    const seat = link.bind("wl_seat", 1)
+    const device = link.NewId()
+    var request = wayland.NewRequest(manager, 1)
+    request.U32(device)
+    request.U32(seat)
+    link.send(&request)
+    var clipboard = own WaylandClipboard {
+        link = link
+        manager = manager
+        device = device
+        offers = collections.NewQueue<clipOffer>()
+        current = 0
+        primary = 0
+        source = 0
+        changed = false
+        transfer = transfer
+    }
+    const answered = clipboard.link.roundtrip() else reason {
+        clipboard.link.close()
+        return .Err(reason)
+    }
+    clipboard.handleAll($answered)
+    clipboard.changed = false
+    .Ok(clipboard)
+}

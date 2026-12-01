@@ -1,0 +1,468 @@
+package sinty.core
+
+import linux
+import reals
+import std.bytes
+import std.collections
+
+fn edgeKindNumber(kind EdgeKind) u64 {
+    match kind {
+        Entered: 1
+        Motion: 2
+        Button: 3
+        Axis: 4
+        Key: 5
+        Left: 6
+        Pressing: 7
+        ProbePushed: 8
+        WindowEntered: 9
+        WindowLeft: 10
+        WindowDropped: 11
+    }
+}
+
+struct dragBench {
+    core own WaylandShare
+    reader own WaylandShare
+
+    fn Pump(&self, milliseconds u64) void {
+        const until = nowMilliseconds() + milliseconds
+        const poller = linux.NewPoller() else {
+            panic("poller")
+        }
+        poller.Watch(self.core.Descriptor(), 1) else {
+            panic("watch")
+        }
+        poller.Watch(self.reader.Descriptor(), 2) else {
+            panic("watch")
+        }
+        while nowMilliseconds() < until {
+            const ready = poller.Wait(10) else {
+                panic("wait")
+            }
+            self.core.Expire(nowMilliseconds())
+            self.reader.Expire(nowMilliseconds())
+            if ready.TimedOut continue
+            if ready.Token == 1 {
+                self.core.Dispatch() else reason {
+                    panic(reason)
+                }
+            }
+            if ready.Token == 2 {
+                self.reader.Dispatch() else reason {
+                    panic(reason)
+                }
+            }
+        }
+    }
+
+    // Looks for the drag going on, as `CurrentDrag` does.
+    fn Look(&self) own DragLookup {
+        self.reader.StartLookup()
+        const until = nowMilliseconds() + 5000
+        while nowMilliseconds() < until {
+            match self.reader.TakeLookup() {
+                Some(found): {
+                    return found
+                }
+                None: {}
+            }
+            self.Pump(20)
+        }
+        panic("the look never ended")
+    }
+
+    fn Read(&self) own ClipboardRead {
+        const until = nowMilliseconds() + 5000
+        while nowMilliseconds() < until {
+            self.Pump(20)
+            match self.reader.TakeRead() {
+                Some(found): {
+                    return found
+                }
+                None: {}
+            }
+        }
+        panic("the read never ended")
+    }
+
+    fn Outcome(&self) bool {
+        const until = nowMilliseconds() + 5000
+        while nowMilliseconds() < until {
+            self.Pump(20)
+            match self.core.TakeDragOutcome() {
+                Some(dropped): {
+                    return dropped
+                }
+                None: {}
+            }
+        }
+        panic("the drag never ended")
+    }
+}
+
+fn openDragBench(socket String) Option<own dragBench> {
+    const core = OpenShare(socket) else reason {
+        panic(reason)
+    }
+    const reader = OpenShare(socket) else reason {
+        panic(reason)
+    }
+    if !core.CanDrag() return .None
+    .Some(own dragBench { core = core reader = reader })
+}
+
+fn oneItem(mime String, data String) own ClipItems {
+    var items = NoClipItems()
+    items.Add(mime, bytes.FromText(data))
+    items
+}
+
+test "no drag is reported when none goes on" {
+    const started = startCompositor()
+    var compositor = match started {
+        Some(found): found
+        None: {
+            return
+        }
+    }
+    const opened = openDragBench(compositor.Socket)
+    var bench = match opened {
+        Some(found): found
+        None: {
+            compositor.Stop()
+            return
+        }
+    }
+    const looked = bench.Look()
+    expect(!looked.Present && looked.Failure == "")
+    bench.core.Close()
+    bench.reader.Close()
+    compositor.Stop()
+}
+
+test "a carried drag is read and cancelled" {
+    const started = startCompositor()
+    var compositor = match started {
+        Some(found): found
+        None: {
+            return
+        }
+    }
+    const opened = openDragBench(compositor.Socket)
+    var bench = match opened {
+        Some(found): found
+        None: {
+            compositor.Stop()
+            return
+        }
+    }
+    var items = oneItem(ClipText(), "dragged")
+    bench.core.StartDrag(&items, 0) else reason {
+        panic(reason)
+    }
+    bench.Pump(100)
+    const looked = bench.Look()
+    expect(looked.Present)
+    bench.reader.ReadDrag()
+    var again = bench.Read()
+    expect(again.Items.Len() == 0)
+    bench.reader.readDragWith(exactly("UTF8_STRING"))
+    var read = bench.Read()
+    const item = onlyItem(&read)
+    expect(textOf(item.Data) == "dragged")
+    bench.reader.FinishDrag(false)
+    expect(!bench.Outcome())
+    bench.reader.CloseDragOffer()
+    bench.Pump(100)
+    const after = bench.Look()
+    expect(!after.Present)
+    bench.core.Close()
+    bench.reader.Close()
+    compositor.Stop()
+}
+
+test "a drag dropped elsewhere finishes" {
+    const started = startCompositor()
+    var compositor = match started {
+        Some(found): found
+        None: {
+            return
+        }
+    }
+    const opened = openDragBench(compositor.Socket)
+    var bench = match opened {
+        Some(found): found
+        None: {
+            compositor.Stop()
+            return
+        }
+    }
+    var items = oneItem("text/uri-list", "file:///a\r\n")
+    bench.core.StartDrag(&items, 0) else reason {
+        panic(reason)
+    }
+    bench.Pump(100)
+    const looked = bench.Look()
+    expect(looked.Present)
+    bench.reader.FinishDrag(true)
+    expect(bench.Outcome())
+    bench.core.Close()
+    bench.reader.Close()
+    compositor.Stop()
+}
+
+test "cancel ends the drag and another can start" {
+    const started = startCompositor()
+    var compositor = match started {
+        Some(found): found
+        None: {
+            return
+        }
+    }
+    const opened = openDragBench(compositor.Socket)
+    var bench = match opened {
+        Some(found): found
+        None: {
+            compositor.Stop()
+            return
+        }
+    }
+    var first = oneItem(ClipText(), "x")
+    bench.core.StartDrag(&first, 0) else reason {
+        panic(reason)
+    }
+    bench.core.CancelDrag()
+    expect(!bench.Outcome())
+    bench.Pump(100)
+    const gone = bench.Look()
+    expect(!gone.Present)
+    var second = oneItem(ClipText(), "y")
+    bench.core.StartDrag(&second, 0) else reason {
+        panic(reason)
+    }
+    bench.Pump(100)
+    const again = bench.Look()
+    expect(again.Present)
+    bench.core.Close()
+    bench.reader.Close()
+    compositor.Stop()
+}
+
+struct edgeBench {
+    share own WaylandShare
+    desktop own WaylandDesktop
+    windows own collections.Queue<own WaylandWindow>
+    events own collections.Queue<EdgeEvent>
+    touched bool
+
+    fn Pump(&self, milliseconds u64) void {
+        var windows = replace self.windows with collections.NewQueue<own WaylandWindow>()
+        self.pumpWith(&windows, milliseconds)
+        self.windows = windows
+        var taken = self.share.TakeEvents()
+        while taken.Len() > 0 {
+            match taken.Dequeue() {
+                Some(event): {
+                    const number = edgeKindNumber(event.Kind)
+                    if number != 7 && number != 2 {
+                        self.events.Enqueue($event)
+                    }
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn pumpWith(&self, &windows collections.Queue<own WaylandWindow>, milliseconds u64) void {
+        const until = nowMilliseconds() + milliseconds
+        const poller = linux.NewPoller() else {
+            panic("poller")
+        }
+        poller.Watch(self.share.Descriptor(), 1) else {
+            panic("watch")
+        }
+        poller.Watch(self.desktop.Descriptor(), 2) else {
+            panic("watch")
+        }
+        var count = windows.Len()
+        while count > 0 {
+            count -= 1
+            match windows.Dequeue() {
+                Some(open): {
+                    poller.Watch(open.Descriptor(), 3) else {
+                        panic("watch")
+                    }
+                    windows.Enqueue($open)
+                }
+                None: {}
+            }
+        }
+        while nowMilliseconds() < until {
+            const ready = poller.Wait(5) else {
+                panic("wait")
+            }
+            if ready.TimedOut continue
+            if ready.Token == 1 {
+                self.share.Dispatch() else reason {
+                    panic(reason)
+                }
+            }
+            if ready.Token == 2 {
+                self.desktop.Dispatch() else reason {
+                    panic(reason)
+                }
+            }
+            if ready.Token == 3 {
+                match windows.Dequeue() {
+                    Some(found): {
+                        var open = found
+                        open.Dispatch() else reason {
+                            panic(reason)
+                        }
+                        const heard = open.TakeInput()
+                        self.touched = self.touched || heard.Len() > 0
+                        windows.Enqueue($open)
+                    }
+                    None: {}
+                }
+            }
+        }
+    }
+
+    fn Next(&self, kind u64) EdgeEvent {
+        const until = nowMilliseconds() + 5000
+        while nowMilliseconds() < until {
+            match self.events.Dequeue() {
+                Some(event): {
+                    if edgeKindNumber(event.Kind) != kind {
+                        panic("got another event")
+                    }
+                    return event
+                }
+                None: {}
+            }
+            self.Pump(20)
+        }
+        panic("the event never came")
+    }
+
+    fn Quiet(&self) void {
+        self.Pump(700)
+        expect(self.events.Len() == 0)
+    }
+
+    fn Over(&self, x u32, y u32, w u32, h u32) bool {
+        self.Pump(10)
+        self.touched = false
+        self.desktop.MoveTo(x, y, w, h)
+        self.desktop.Move(1.0, 0.0)
+        self.desktop.Move(0.0 - 1.0, 0.0)
+        self.Pump(60)
+        self.touched
+    }
+
+    fn Push(&self, dx f64, times u32) void {
+        var done u32 = 0
+        while done < times {
+            done += 1
+            self.desktop.Move(dx, 0.0)
+            self.Pump(5)
+        }
+    }
+}
+
+fn nearly(value f64, wanted f64) bool {
+    value >= wanted - 2.0 && value <= wanted + 2.0
+}
+
+test "edge events and a window carried to the edge" {
+    const started = startCompositor()
+    var compositor = match started {
+        Some(found): found
+        None: {
+            return
+        }
+    }
+    const share = OpenShare(compositor.Socket) else reason {
+        panic(reason)
+    }
+    const desktop = ConnectDesktop(compositor.Socket) else reason {
+        panic(reason)
+    }
+    var bench = own edgeBench {
+        share = share
+        desktop = desktop
+        windows = collections.NewQueue<own WaylandWindow>()
+        events = collections.NewQueue<EdgeEvent>()
+        touched = false
+    }
+    var outputs = bench.share.Outputs()
+    expect(outputs.Len() == 1)
+    const output = match outputs.Dequeue() {
+        Some(found): found
+        None: panic("no output")
+    }
+    expect(output.W != 0)
+    const w = u32Of(u64From(output.W))
+    const h = u32Of(u64From(output.H))
+    const edge = bench.share.Edge(output.Name, .Right, 0, output.H)
+    bench.desktop.StartInput("us") else reason {
+        panic(reason)
+    }
+    bench.desktop.MoveTo(w - 1, h / 2, w, h)
+    bench.Push(10.0, 4)
+    const crossed = bench.Next(1)
+    const half = reals.OfUnsigned(u64.From(h / 2))
+    expect(nearly(crossed.X, half))
+    bench.share.Release(edge, half)
+    discard bench.Next(6)
+    const opened = OpenWindow(compositor.Socket, "drag me", "dev.sinty.DragTest", 400, 300) else reason {
+        panic(reason)
+    }
+    bench.windows.Enqueue($opened)
+    bench.Pump(500)
+    var gx u32 = 0
+    var gy u32 = 0
+    var y u32 = 40
+    while y < h && gx == 0 {
+        var x u32 = 40
+        while x < w / 2 {
+            if bench.Over(x, y, w, h) {
+                gx = x
+                gy = y
+                break
+            }
+            x += 40
+        }
+        y += 40
+    }
+    expect(gx != 0)
+    bench.desktop.MoveTo(gx, gy, w, h)
+    bench.desktop.Key(125, true)
+    bench.desktop.Button(272, true)
+    bench.Push(25.0, w / 25 + 10)
+    const entered = bench.Next(9)
+    expect(entered.AppID == "dev.sinty.DragTest")
+    expect(i64.From(entered.PID) == i64.From(linux.Process()))
+    bench.Push(0.0 - 30.0, 3)
+    discard bench.Next(10)
+    bench.Push(25.0, 12)
+    discard bench.Next(9)
+    bench.desktop.Button(272, false)
+    bench.desktop.Key(125, false)
+    discard bench.Next(11)
+    bench.Pump(200)
+    expect(bench.Over(gx, gy, w, h))
+    bench.desktop.MoveTo(gx, gy, w, h)
+    bench.desktop.Key(125, true)
+    bench.desktop.Button(272, true)
+    bench.Push(25.0, (w - 1 - gx + 24) / 25 + 2)
+    bench.Pump(100)
+    bench.desktop.Button(272, false)
+    bench.desktop.Key(125, false)
+    bench.Quiet()
+    bench.share.Close()
+    bench.desktop.Close()
+    compositor.Stop()
+}

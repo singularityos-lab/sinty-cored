@@ -1,0 +1,404 @@
+package sinty.core
+
+import linux
+import std.bytes
+import std.collections
+import std.text
+import texts
+import wayland
+
+fn clipReadLimit() u64 {
+    3000
+}
+
+fn clipPipeToken() u64 {
+    2
+}
+
+fn clipWriterBase() u64 {
+    1024
+}
+
+// What a read of a clipboard or a drag came to: its items, or why it
+// failed.
+struct ClipboardRead {
+    // Holds the items read, none when they came from a Core.
+    Items own ClipItems
+    // Holds why the read failed, or nothing.
+    Failure String
+}
+
+// A program pasting or dropping items set with a provider: the data to
+// hand over waits for `Answer` with the same token.
+struct ClipRequest {
+    // Holds the token to answer with.
+    Token u64
+    // Holds the provider the items were set with.
+    Provider u64
+    // Holds the type asked for.
+    Mime String
+    // Holds the bytes of that type among the items, empty when none.
+    Data own bytes.Bytes
+}
+
+struct clipWriter {
+    descriptor i32
+    data own bytes.Bytes
+    sent u64
+}
+
+struct clipWaiting {
+    token u64
+    descriptor i32
+}
+
+// The data that crosses a Wayland connection through pipes: an offer
+// read one type at a time, and the items this side offers written to
+// whoever asks for them. The pipes are watched by the poller of the
+// connection, the one being read under `clipPipeToken`, each one being
+// written under `clipWriterBase` plus its descriptor.
+struct wlTransfer {
+    object u32
+    opcode u16
+    reading bool
+    wants ClipWants
+    next i32
+    pipe i32
+    gathered own bytes.Builder
+    oversize bool
+    deadline u64
+    total u64
+    items own ClipItems
+    done Option<own ClipboardRead>
+    sourceItems own ClipItems
+    sourceProvider u64
+    writers own collections.Queue<own clipWriter>
+    waiting own collections.Queue<clipWaiting>
+    requests own collections.Queue<own ClipRequest>
+    nextToken u64
+
+    // Starts reading the wanted types of an offer, each asked for with a
+    // `receive` request of the given opcode; a read already running
+    // goes on.
+    fn Start(&self, &link wlLink, object u32, opcode u16, wants ClipWants) void {
+        if self.reading return
+        self.items = NoClipItems()
+        self.total = 0
+        self.done = .None
+        if object == 0 {
+            self.done = .Some(own ClipboardRead { Items = NoClipItems() Failure = "" })
+            return
+        }
+        self.reading = true
+        self.object = object
+        self.opcode = opcode
+        self.wants = ClipWants { Read = copiedList(wants.Read) As = copiedList(wants.As) }
+        self.next = 0
+        self.receiveNext(&link)
+    }
+
+    fn Reading(self) bool {
+        self.reading
+    }
+
+    fn ReadsFrom(self, object u32) bool {
+        self.reading && self.object == object
+    }
+
+    fn ReadDeadline(self) Option<u64> {
+        if !self.reading || self.pipe < 0 return .None
+        .Some(self.deadline)
+    }
+
+    // Gives up on a type that did not arrive in time, as an empty one.
+    fn Expire(&self, &link wlLink, now u64) void {
+        if !self.reading || self.pipe < 0 || now < self.deadline return
+        self.closePipe(&link)
+        self.next += 1
+        self.receiveNext(&link)
+    }
+
+    fn TakeRead(&self) Option<own ClipboardRead> {
+        replace self.done with .None
+    }
+
+    // Ends a read whose offer went away with what came so far.
+    fn Abort(&self, &link wlLink) void {
+        if self.reading {
+            self.finishRead(&link, "")
+        }
+    }
+
+    fn receiveNext(&self, &link wlLink) void {
+        while self.next < self.wants.Read.Len() {
+            const mime = self.wants.Read.At(self.next)
+            const ends = linux.Pipe() else error {
+                self.finishRead(&link, linux.Describe(error))
+                return
+            }
+            var request = wayland.NewRequest(self.object, self.opcode)
+            request.Text(mime)
+            request.Pass(ends.Writer)
+            link.send(&request)
+            linux.CloseDescriptor(ends.Writer)
+            match link.poller.Watch(ends.Reader, clipPipeToken()) {
+                Ok: {}
+                Err(error): {
+                    linux.CloseDescriptor(ends.Reader)
+                    self.finishRead(&link, linux.Describe(error))
+                    return
+                }
+            }
+            self.pipe = ends.Reader
+            self.oversize = false
+            self.gathered = match bytes.NewBuilder(ClipMaxItem()) {
+                Ok(made): made
+                Err(error): {
+                    self.closePipe(&link)
+                    self.finishRead(&link, "out of memory")
+                    return
+                }
+            }
+            self.deadline = nowMilliseconds() + clipReadLimit()
+            return
+        }
+        self.finishRead(&link, "")
+    }
+
+    fn closePipe(&self, &link wlLink) void {
+        if self.pipe < 0 return
+        // A pipe the kernel already dropped from the poller needs nothing more.
+        discard link.poller.Forget(self.pipe)
+        linux.CloseDescriptor(self.pipe)
+        self.pipe = 0 - 1
+    }
+
+    fn readPipe(&self, &link wlLink) void {
+        if self.pipe < 0 return
+        const chunk = linux.ReadSome(self.pipe, 65536) else error {
+            if linux.ErrorNumber(error) == 11 return
+            self.closePipe(&link)
+            self.next += 1
+            self.receiveNext(&link)
+            return
+        }
+        if lengthOf(chunk) > 0 {
+            match self.gathered.Write(chunk) {
+                Ok: {}
+                Err(error): {
+                    self.oversize = true
+                }
+            }
+            return
+        }
+        self.closePipe(&link)
+        if !self.oversize {
+            const data = self.gathered.Finish() else {
+                self.next += 1
+                self.receiveNext(&link)
+                return
+            }
+            const length = lengthOf(data)
+            if self.total + length <= ClipMaxTotal() {
+                self.total += length
+                self.items.Add(self.wants.As.At(self.next), data)
+            }
+        }
+        self.next += 1
+        self.receiveNext(&link)
+    }
+
+    fn finishRead(&self, &link wlLink, failure String) void {
+        self.closePipe(&link)
+        self.reading = false
+        var failed = text.Copy(failure)
+        if failed == "" {
+            failed = text.Copy(link.failure)
+        }
+        const items = replace self.items with NoClipItems()
+        self.done = .Some(own ClipboardRead { Items = items Failure = failed })
+    }
+
+    // Keeps the items this side offers and who provides what is asked
+    // of them; 0 hands them over as they are.
+    fn Offer(&self, &items ClipItems, provider u64) void {
+        self.sourceItems = NoClipItems()
+        var taken = items.Taken()
+        while taken.Len() > 0 {
+            match taken.Dequeue() {
+                Some(item): self.sourceItems.Add(item.Mime, item.Data)
+                None: {}
+            }
+        }
+        self.sourceProvider = provider
+    }
+
+    // Answers a `send` of a type into a descriptor: at once, or through
+    // a request when the items have a provider.
+    fn Serve(&self, &link wlLink, mime String, descriptor i32) void {
+        if descriptor < 0 return
+        const data = match self.sourceItems.Find(mime) {
+            Some(found): found
+            None: bytes.FromText("")
+        }
+        if self.sourceProvider == 0 {
+            self.write(&link, descriptor, $data)
+            return
+        }
+        self.nextToken += 1
+        self.waiting.Enqueue(clipWaiting { token = self.nextToken descriptor = descriptor })
+        self.requests.Enqueue(own ClipRequest {
+            Token = self.nextToken
+            Provider = self.sourceProvider
+            Mime = text.Copy(mime)
+            Data = data
+        })
+    }
+
+    fn TakeRequests(&self) own collections.Queue<own ClipRequest> {
+        var out = collections.NewQueue<own ClipRequest>()
+        while self.requests.Len() > 0 {
+            match self.requests.Dequeue() {
+                Some(request): out.Enqueue($request)
+                None: {}
+            }
+        }
+        out
+    }
+
+    fn Answer(&self, &link wlLink, token u64, data bytes.Bytes) void {
+        var count = self.waiting.Len()
+        while count > 0 {
+            count -= 1
+            match self.waiting.Dequeue() {
+                Some(entry): {
+                    if entry.token == token {
+                        self.write(&link, entry.descriptor, copiedBytes(data))
+                        continue
+                    }
+                    self.waiting.Enqueue(entry)
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn write(&self, &link wlLink, descriptor i32, $data own bytes.Bytes) void {
+        if lengthOf(data) == 0 {
+            linux.CloseDescriptor(descriptor)
+            return
+        }
+        match linux.DoNotWait(descriptor) {
+            Ok: {}
+            Err(error): {
+                linux.CloseDescriptor(descriptor)
+                return
+            }
+        }
+        var writer = own clipWriter { descriptor = descriptor data = data sent = 0 }
+        if pushWriter(&writer) {
+            linux.CloseDescriptor(descriptor)
+            return
+        }
+        const token = clipWriterBase() + u64From(i64.From(descriptor))
+        match link.poller.WatchWritable(descriptor, token, true) {
+            Ok: self.writers.Enqueue($writer)
+            Err(error): linux.CloseDescriptor(descriptor)
+        }
+    }
+
+    fn serveWriter(&self, &link wlLink, descriptor i32) void {
+        var count = self.writers.Len()
+        while count > 0 {
+            count -= 1
+            match self.writers.Dequeue() {
+                Some(found): {
+                    var writer = found
+                    if writer.descriptor != descriptor {
+                        self.writers.Enqueue($writer)
+                        continue
+                    }
+                    if pushWriter(&writer) {
+                        // A descriptor already closed by the reader is forgotten by the kernel.
+                        discard link.poller.Forget(descriptor)
+                        linux.CloseDescriptor(descriptor)
+                        continue
+                    }
+                    self.writers.Enqueue($writer)
+                }
+                None: {}
+            }
+        }
+    }
+
+    // Handles a ready token of the poller; false when it is not one of
+    // the transfer's.
+    fn Ready(&self, &link wlLink, token u64) bool {
+        if token == clipPipeToken() {
+            self.readPipe(&link)
+            return true
+        }
+        if token < clipWriterBase() return false
+        self.serveWriter(&link, i32Of(token - clipWriterBase()))
+        true
+    }
+
+    fn Close(&self, &link wlLink) void {
+        self.closePipe(&link)
+        while self.writers.Len() > 0 {
+            match self.writers.Dequeue() {
+                Some(writer): linux.CloseDescriptor(writer.descriptor)
+                None: {}
+            }
+        }
+        while self.waiting.Len() > 0 {
+            match self.waiting.Dequeue() {
+                Some(entry): linux.CloseDescriptor(entry.descriptor)
+                None: {}
+            }
+        }
+    }
+}
+
+// Writes what the pipe takes now; true once the writer is done, all sent
+// or the reader gone.
+fn pushWriter(&writer clipWriter) bool {
+    const size = lengthOf(writer.data)
+    while writer.sent < size {
+        const rest = writer.data.Slice(writer.sent, size) else {
+            return true
+        }
+        const written = linux.WriteSome(writer.descriptor, rest) else error {
+            return linux.ErrorNumber(error) != 11
+        }
+        if written == 0 return false
+        writer.sent += written
+    }
+    true
+}
+
+fn newTransfer() Result<own wlTransfer, String> {
+    const gathered = bytes.NewBuilder(1) else {
+        return .Err("out of memory")
+    }
+    .Ok(own wlTransfer {
+        object = 0
+        opcode = 0
+        reading = false
+        wants = ChooseClip(texts.NewList())
+        next = 0
+        pipe = 0 - 1
+        gathered = gathered
+        oversize = false
+        deadline = 0
+        total = 0
+        items = NoClipItems()
+        done = .None
+        sourceItems = NoClipItems()
+        sourceProvider = 0
+        writers = collections.NewQueue<own clipWriter>()
+        waiting = collections.NewQueue<clipWaiting>()
+        requests = collections.NewQueue<own ClipRequest>()
+        nextToken = 0
+    })
+}

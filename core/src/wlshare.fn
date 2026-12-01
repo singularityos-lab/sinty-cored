@@ -1,0 +1,765 @@
+package sinty.core
+
+import linux
+import std.bytes
+import std.collections
+import std.text
+import texts
+import wayland
+
+// Says the desktop cannot carry drags to other devices.
+fn WaylandNoDrag() String {
+    "the desktop cannot carry drags to other devices"
+}
+
+// Says the compositor did not describe the drag in time.
+fn WaylandDragUndescribed() String {
+    "the compositor did not describe the drag"
+}
+
+// Tells why the pointer left an edge: let go by `Release`.
+fn LeftReleased() u32 {
+    0
+}
+
+// Tells why the pointer left an edge: it went back on the screen.
+fn LeftEscaped() u32 {
+    1
+}
+
+// Tells why the pointer left an edge: the compositor took it back.
+fn LeftCancelled() u32 {
+    2
+}
+
+fn dragLookupLimit() u64 {
+    2000
+}
+
+// What happened at an edge of the screen, or at a probe.
+enum EdgeKind {
+    // The pointer crossed the edge and is held there.
+    Entered
+    // The held pointer moved.
+    Motion
+    // A button changed while the pointer was held.
+    Button
+    // The wheel turned while the pointer was held.
+    Axis
+    // A key changed while the pointer was held.
+    Key
+    // The pointer left the edge; `Code` tells why.
+    Left
+    // The pointer pushes against the edge, `Progress` of the way.
+    Pressing
+    // A button was pushed somewhere, seen by a probe.
+    ProbePushed
+    // A window being moved reached the edge.
+    WindowEntered
+    // The window being moved went back.
+    WindowLeft
+    // The window being moved was let go over the edge.
+    WindowDropped
+}
+
+// One event of an edge or a probe.
+struct EdgeEvent {
+    // Holds the edge or probe it came from.
+    Edge u32
+    // Holds what happened.
+    Kind EdgeKind
+    // Holds the position across, or the wheel value.
+    X f64
+    // Holds the position along.
+    Y f64
+    // Holds the button, key or axis, or why the pointer left.
+    Code u32
+    // Tells whether the button or key went down.
+    Pressed bool
+    // Holds the discrete wheel steps.
+    Discrete i32
+    // Holds how far the pointer pushed, from 0 to 1.
+    Progress f64
+    // Holds the output a probe saw the push on.
+    Output String
+    // Holds the app id of the window moved.
+    AppID String
+    // Holds the process that opened the window moved.
+    PID i32
+}
+
+// An output of the desktop: its name and where it sits.
+struct WaylandOutput {
+    // Holds the name.
+    Name String
+    // Holds the left of its place in the layout.
+    X i64
+    // Holds the top of its place in the layout.
+    Y i64
+    // Holds the width in pixels.
+    W i64
+    // Holds the height in pixels.
+    H i64
+    // Holds the scale, at least 1.
+    Scale i64
+}
+
+struct outputState {
+    id u32
+    output WaylandOutput
+}
+
+// How a look for the current drag ended.
+struct DragLookup {
+    // Tells whether a drag is going on.
+    Present bool
+    // Holds the types it offers.
+    Mimes texts.List
+    // Holds why the look failed, or nothing.
+    Failure String
+}
+
+// The desktop handing its input over at the edges of the screen, and
+// carrying drags to and from other devices. Everything comes as events
+// through `Dispatch` whenever `Descriptor` is ready; `Expire` ends what
+// waits past `Deadline`.
+struct WaylandShare {
+    link own wlLink
+    manager u32
+    version u32
+    outputs own collections.Queue<outputState>
+    edges own collections.Queue<u32>
+    probes own collections.Queue<u32>
+    events own collections.Queue<EdgeEvent>
+    transfer own wlTransfer
+    lookup u32
+    lookupMimes texts.List
+    lookupDeadline u64
+    looked Option<own DragLookup>
+    offer u32
+    offerMimes texts.List
+    source u32
+    dropped bool
+    ended bool
+    outcome Option<bool>
+
+    // Returns the descriptor to watch.
+    fn Descriptor(self) i32 {
+        self.link.poller.Descriptor()
+    }
+
+    // Tells whether the compositor carries drags.
+    fn CanDrag(self) bool {
+        self.version >= 4
+    }
+
+    // Lists the outputs, in the order the compositor announced them.
+    fn Outputs(&self) own collections.Queue<WaylandOutput> {
+        var out = collections.NewQueue<WaylandOutput>()
+        var count = self.outputs.Len()
+        while count > 0 {
+            count -= 1
+            match self.outputs.Dequeue() {
+                Some(entry): {
+                    out.Enqueue(copiedOutput(entry.output))
+                    self.outputs.Enqueue($entry)
+                }
+                None: {}
+            }
+        }
+        out
+    }
+
+    // Takes the events of the edges and probes so far.
+    fn TakeEvents(&self) own collections.Queue<EdgeEvent> {
+        var out = collections.NewQueue<EdgeEvent>()
+        while self.events.Len() > 0 {
+            match self.events.Dequeue() {
+                Some(event): out.Enqueue($event)
+                None: {}
+            }
+        }
+        out
+    }
+
+    // Watches a stretch of a side of an output, from start to end along
+    // it, and returns the edge its events come from.
+    fn Edge(&self, output String, side EdgeSide, start i64, end i64) u32 {
+        const id = self.link.NewId()
+        self.edges.Enqueue(id)
+        var request = wayland.NewRequest(self.manager, 1)
+        request.U32(id)
+        request.Text(output)
+        request.U32(sideNumber(side))
+        request.I32(i32Of(u64From(start)))
+        request.I32(i32Of(u64From(end)))
+        self.link.send(&request)
+        id
+    }
+
+    // Lets the held pointer back on the screen at a place along the edge.
+    fn Release(&self, edge u32, position f64) void {
+        var request = wayland.NewRequest(edge, 1)
+        request.Fixed(position)
+        self.link.send(&request)
+    }
+
+    // Sets how far the pointer must push before it crosses.
+    fn SetResistance(&self, edge u32, distance u32) void {
+        var request = wayland.NewRequest(edge, 2)
+        request.U32(distance)
+        self.link.send(&request)
+    }
+
+    // Stops watching an edge.
+    fn Drop(&self, edge u32) void {
+        self.link.sendEmpty(edge, 0)
+        var count = self.edges.Len()
+        while count > 0 {
+            count -= 1
+            match self.edges.Dequeue() {
+                Some(id): {
+                    if id != edge {
+                        self.edges.Enqueue(id)
+                    }
+                }
+                None: {}
+            }
+        }
+    }
+
+    // Starts a probe, told of every button pushed on the desktop.
+    fn Probe(&self) u32 {
+        const id = self.link.NewId()
+        self.probes.Enqueue(id)
+        var request = wayland.NewRequest(self.manager, 2)
+        request.U32(id)
+        self.link.send(&request)
+        id
+    }
+
+    fn isEdge(&self, object u32) bool {
+        isIn(&self.edges, object)
+    }
+
+    fn isProbe(&self, object u32) bool {
+        isIn(&self.probes, object)
+    }
+
+    fn handleAll(&self, $events own collections.Queue<wayland.Event>) void {
+        var listed = events
+        while listed.Len() > 0 {
+            match listed.Dequeue() {
+                Some(event): self.handle(event)
+                None: {}
+            }
+        }
+    }
+
+    fn handle(&self, event wayland.Event) void {
+        if self.link.absorb(event) return
+        var args = wayland.ArgsOf(event)
+        const object = event.Object
+        if object == self.lookup && self.lookup != 0 {
+            self.lookupEvent(event.Opcode, &args)
+            return
+        }
+        if object == self.source && self.source != 0 {
+            self.sourceEvent(event.Opcode, &args)
+            return
+        }
+        if self.isEdge(object) {
+            self.edgeEvent(object, event.Opcode, &args)
+            return
+        }
+        if self.isProbe(object) {
+            if event.Opcode != 0 return
+            const name = args.Text()
+            const code = args.U32()
+            const x = args.Fixed()
+            const y = args.Fixed()
+            if args.Short return
+            var found = edgeEventOf(object, .ProbePushed)
+            found.Output = text.Copy(name)
+            found.Code = code
+            found.X = x
+            found.Y = y
+            self.events.Enqueue($found)
+            return
+        }
+        self.outputEvent(object, event.Opcode, &args)
+    }
+
+    fn edgeEvent(&self, edge u32, opcode u16, &args wayland.Args) void {
+        if opcode == 0 {
+            var found = edgeEventOf(edge, .Pressing)
+            found.X = args.Fixed()
+            found.Y = args.Fixed()
+            found.Progress = args.Fixed()
+            self.keep($found, args.Short)
+            return
+        }
+        if opcode == 1 || opcode == 2 {
+            var found = edgeEventOf(edge, .Entered)
+            if opcode == 2 {
+                found.Kind = .Motion
+            }
+            found.X = args.Fixed()
+            found.Y = args.Fixed()
+            self.keep($found, args.Short)
+            return
+        }
+        if opcode == 3 || opcode == 5 {
+            var found = edgeEventOf(edge, .Button)
+            if opcode == 5 {
+                found.Kind = .Key
+            }
+            found.Code = args.U32()
+            found.Pressed = args.U32() != 0
+            self.keep($found, args.Short)
+            return
+        }
+        if opcode == 4 {
+            var found = edgeEventOf(edge, .Axis)
+            found.Code = args.U32()
+            found.X = args.Fixed()
+            found.Discrete = args.I32()
+            self.keep($found, args.Short)
+            return
+        }
+        if opcode == 6 {
+            var found = edgeEventOf(edge, .Left)
+            found.Code = args.U32()
+            self.keep($found, args.Short)
+            return
+        }
+        self.windowEvent(edge, opcode, &args)
+    }
+
+    fn windowEvent(&self, edge u32, opcode u16, &args wayland.Args) void {
+        if opcode == 7 {
+            var found = edgeEventOf(edge, .WindowEntered)
+            found.AppID = textOr(&args)
+            found.PID = args.I32()
+            found.X = args.Fixed()
+            found.Y = args.Fixed()
+            const short = args.Short || found.AppID == ""
+            self.keep($found, short)
+            return
+        }
+        if opcode == 8 {
+            self.events.Enqueue(edgeEventOf(edge, .WindowLeft))
+            return
+        }
+        if opcode == 9 {
+            self.events.Enqueue(edgeEventOf(edge, .WindowDropped))
+        }
+    }
+
+    fn keep(&self, $found EdgeEvent, short bool) void {
+        if short return
+        self.events.Enqueue($found)
+    }
+
+    fn outputEvent(&self, object u32, opcode u16, &args wayland.Args) void {
+        var count = self.outputs.Len()
+        while count > 0 {
+            count -= 1
+            match self.outputs.Dequeue() {
+                Some(entry): {
+                    var state = entry
+                    if state.id == object {
+                        applyOutput(&state.output, opcode, &args)
+                    }
+                    self.outputs.Enqueue($state)
+                }
+                None: {}
+            }
+        }
+    }
+
+    // Starts looking for a drag going on, reported by `TakeLookup`.
+    fn StartLookup(&self) void {
+        self.looked = .None
+        if !self.CanDrag() {
+            self.looked = .Some(own DragLookup {
+                Present = false
+                Mimes = texts.NewList()
+                Failure = WaylandNoDrag()
+            })
+            return
+        }
+        self.CloseDragOffer()
+        const id = self.link.NewId()
+        self.lookup = id
+        self.lookupMimes = texts.NewList()
+        self.lookupDeadline = nowMilliseconds() + dragLookupLimit()
+        var request = wayland.NewRequest(self.manager, 4)
+        request.U32(id)
+        self.link.send(&request)
+    }
+
+    fn lookupEvent(&self, opcode u16, &args wayland.Args) void {
+        if opcode == 0 {
+            self.lookupMimes.Append(args.Text())
+            return
+        }
+        if opcode != 1 return
+        const id = self.lookup
+        self.lookup = 0
+        if self.lookupMimes.Len() == 0 {
+            self.link.sendEmpty(id, 0)
+            self.looked = .Some(own DragLookup {
+                Present = false
+                Mimes = texts.NewList()
+                Failure = ""
+            })
+            return
+        }
+        self.offer = id
+        self.offerMimes = copiedList(self.lookupMimes)
+        self.looked = .Some(own DragLookup {
+            Present = true
+            Mimes = copiedList(self.lookupMimes)
+            Failure = ""
+        })
+    }
+
+    // Returns how the look for a drag ended, once it did.
+    fn TakeLookup(&self) Option<own DragLookup> {
+        replace self.looked with .None
+    }
+
+    // Starts reading the drag found by the last look, reported by
+    // `TakeRead`.
+    fn ReadDrag(&self) void {
+        const wants = ChooseClip(copiedList(self.offerMimes))
+        self.readDragWith(wants)
+    }
+
+    fn readDragWith(&self, wants ClipWants) void {
+        const offer = self.offer
+        self.transfer.Start(&self.link, offer, 1, wants)
+    }
+
+    // Returns how the last read of a drag went, once it ended.
+    fn TakeRead(&self) Option<own ClipboardRead> {
+        self.transfer.TakeRead()
+    }
+
+    // Tells the program that started the drag whether it was dropped
+    // here.
+    fn FinishDrag(&self, dropped bool) void {
+        if self.offer == 0 return
+        var request = wayland.NewRequest(self.offer, 2)
+        if dropped {
+            request.U32(1)
+        }
+        if !dropped {
+            request.U32(0)
+        }
+        self.link.send(&request)
+        discard self.link.sync()
+    }
+
+    // Lets go of the drag found by the last look.
+    fn CloseDragOffer(&self) void {
+        if self.offer == 0 return
+        if self.transfer.ReadsFrom(self.offer) {
+            self.transfer.Abort(&self.link)
+        }
+        self.link.sendEmpty(self.offer, 0)
+        self.offer = 0
+        self.offerMimes = texts.NewList()
+    }
+
+    // Starts dragging items from this side; what a program takes from
+    // them comes as a `ClipRequest` when they have a provider.
+    fn StartDrag(&self, &items ClipItems, provider u64) Result<void, String> {
+        if !self.CanDrag() return .Err(WaylandNoDrag())
+        self.CloseDrag()
+        const id = self.link.NewId()
+        self.source = id
+        self.dropped = false
+        self.ended = false
+        self.outcome = .None
+        self.transfer.Offer(&items, provider)
+        var create = wayland.NewRequest(self.manager, 5)
+        create.U32(id)
+        self.link.send(&create)
+        const offers = ClipOffers(&items)
+        var index = 0
+        while index < offers.Len() {
+            var offer = wayland.NewRequest(id, 1)
+            offer.Text(offers.At(index))
+            self.link.send(&offer)
+            index += 1
+        }
+        self.link.sendEmpty(id, 2)
+        self.link.checked()
+    }
+
+    fn sourceEvent(&self, opcode u16, &args wayland.Args) void {
+        if opcode == 0 {
+            const mime = args.Text()
+            const descriptor = self.link.connection.TakeDescriptor()
+            self.transfer.Serve(&self.link, mime, descriptor)
+            return
+        }
+        if opcode == 1 {
+            self.dropped = true
+            return
+        }
+        if opcode == 2 {
+            self.end(self.dropped)
+            return
+        }
+        if opcode == 3 {
+            self.end(false)
+        }
+    }
+
+    fn end(&self, dropped bool) void {
+        if self.ended return
+        self.ended = true
+        self.outcome = .Some(dropped)
+    }
+
+    // Returns whether the drag started here was dropped, once it ended.
+    fn TakeDragOutcome(&self) Option<bool> {
+        const was = self.outcome
+        self.outcome = .None
+        was
+    }
+
+    // Cancels the drag started here.
+    fn CancelDrag(&self) void {
+        if self.source == 0 return
+        self.link.sendEmpty(self.source, 3)
+        discard self.link.sync()
+    }
+
+    // Lets go of the drag started here.
+    fn CloseDrag(&self) void {
+        if self.source == 0 return
+        self.link.sendEmpty(self.source, 0)
+        self.source = 0
+    }
+
+    // Takes the drops that wait for an answer.
+    fn TakeRequests(&self) own collections.Queue<own ClipRequest> {
+        self.transfer.TakeRequests()
+    }
+
+    // Hands over the data a request asked for.
+    fn Answer(&self, token u64, data bytes.Bytes) void {
+        self.transfer.Answer(&self.link, token, data)
+    }
+
+    // Returns the moment something waited for gives up, on the monotonic
+    // clock in milliseconds.
+    fn Deadline(self) Option<u64> {
+        if self.lookup != 0 return .Some(self.lookupDeadline)
+        self.transfer.ReadDeadline()
+    }
+
+    // Ends what waited past its moment.
+    fn Expire(&self, now u64) void {
+        self.transfer.Expire(&self.link, now)
+        if self.lookup == 0 || now < self.lookupDeadline return
+        self.link.sendEmpty(self.lookup, 0)
+        self.lookup = 0
+        self.looked = .Some(own DragLookup {
+            Present = false
+            Mimes = texts.NewList()
+            Failure = WaylandDragUndescribed()
+        })
+    }
+
+    // Handles what is ready.
+    fn Dispatch(&self) Result<void, String> {
+        var rounds = 0
+        while rounds < 64 {
+            rounds += 1
+            const ready = self.link.poller.Wait(0) else error {
+                return .Err(linux.Describe(error))
+            }
+            if ready.TimedOut break
+            if ready.Token != 1 {
+                discard self.transfer.Ready(&self.link, ready.Token)
+                continue
+            }
+            match self.link.read() {
+                Ok(events): self.handleAll($events)
+                Err(reason): {
+                    self.transfer.Abort(&self.link)
+                    return .Err(reason)
+                }
+            }
+        }
+        self.link.checked()
+    }
+
+    // Ends the connection.
+    fn Close(&self) void {
+        self.transfer.Close(&self.link)
+        self.link.close()
+    }
+}
+
+fn isIn(&ids collections.Queue<u32>, object u32) bool {
+    var found = false
+    var count = ids.Len()
+    while count > 0 {
+        count -= 1
+        match ids.Dequeue() {
+            Some(id): {
+                found = found || id == object
+                ids.Enqueue(id)
+            }
+            None: {}
+        }
+    }
+    found
+}
+
+fn sideNumber(side EdgeSide) u32 {
+    match side {
+        Left: 0
+        Right: 1
+        Top: 2
+        Bottom: 3
+    }
+}
+
+fn edgeEventOf(edge u32, kind EdgeKind) EdgeEvent {
+    EdgeEvent {
+        Edge = edge
+        Kind = kind
+        X = 0.0
+        Y = 0.0
+        Code = 0
+        Pressed = false
+        Discrete = 0
+        Progress = 0.0
+        Output = ""
+        AppID = ""
+        PID = 0
+    }
+}
+
+fn copiedOutput(output WaylandOutput) WaylandOutput {
+    WaylandOutput {
+        Name = text.Copy(output.Name)
+        X = output.X
+        Y = output.Y
+        W = output.W
+        H = output.H
+        Scale = output.Scale
+    }
+}
+
+fn applyOutput(&output WaylandOutput, opcode u16, &args wayland.Args) void {
+    if opcode == 0 {
+        const x = args.I32()
+        const y = args.I32()
+        if args.Short return
+        output.X = i64.From(x)
+        output.Y = i64.From(y)
+        return
+    }
+    if opcode == 1 {
+        const flags = args.U32()
+        const w = args.I32()
+        const h = args.I32()
+        if args.Short || (flags & 1) == 0 return
+        output.W = i64.From(w)
+        output.H = i64.From(h)
+        return
+    }
+    if opcode == 3 {
+        const scale = args.I32()
+        if args.Short return
+        output.Scale = i64.From(scale)
+        if output.Scale < 1 {
+            output.Scale = 1
+        }
+        return
+    }
+    if opcode == 4 {
+        output.Name = textOr(&args)
+    }
+}
+
+// Opens the share of input of the compositor behind a socket.
+fn OpenShare(socket String) Result<own WaylandShare, String> {
+    // Without it a drop whose reader left would end the daemon.
+    discard linux.IgnoreBrokenPipes()
+    const dialed = wlDial(socket) else reason {
+        return .Err(reason)
+    }
+    var link = dialed
+    const iface = "zsingularity_input_share_manager_v1"
+    if !link.has(iface) {
+        link.close()
+        return .Err(WaylandNoShare())
+    }
+    var version = link.version(iface)
+    if version > 4 {
+        version = 4
+    }
+    const manager = link.bind(iface, 4)
+    if version >= 4 {
+        discard link.bind("wl_seat", 1)
+    }
+    const transfer = newTransfer() else reason {
+        link.close()
+        return .Err(reason)
+    }
+    var outputs = collections.NewQueue<outputState>()
+    var count = link.outputs.Len()
+    while count > 0 {
+        count -= 1
+        match link.outputs.Dequeue() {
+            Some(global): {
+                const id = link.bindGlobal(global, 4)
+                outputs.Enqueue(outputState {
+                    id = id
+                    output = WaylandOutput { Name = "" X = 0 Y = 0 W = 0 H = 0 Scale = 1 }
+                })
+                link.outputs.Enqueue($global)
+            }
+            None: {}
+        }
+    }
+    var share = own WaylandShare {
+        link = link
+        manager = manager
+        version = version
+        outputs = outputs
+        edges = collections.NewQueue<u32>()
+        probes = collections.NewQueue<u32>()
+        events = collections.NewQueue<EdgeEvent>()
+        transfer = transfer
+        lookup = 0
+        lookupMimes = texts.NewList()
+        lookupDeadline = 0
+        looked = .None
+        offer = 0
+        offerMimes = texts.NewList()
+        source = 0
+        dropped = false
+        ended = false
+        outcome = .None
+    }
+    var round = 0
+    while round < 2 {
+        round += 1
+        const answered = share.link.roundtrip() else reason {
+            share.link.close()
+            return .Err(reason)
+        }
+        share.handleAll($answered)
+    }
+    .Ok(share)
+}

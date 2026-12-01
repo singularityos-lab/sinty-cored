@@ -1,0 +1,230 @@
+package sinty.core
+
+import linux
+import std.bytes
+import std.collections
+import std.text
+import texts
+
+struct clipBench {
+    app own WaylandClipboard
+    peer own WaylandClipboard
+
+    fn Pump(&self, milliseconds u64) void {
+        const until = nowMilliseconds() + milliseconds
+        const poller = linux.NewPoller() else {
+            panic("poller")
+        }
+        poller.Watch(self.app.Descriptor(), 1) else {
+            panic("watch")
+        }
+        poller.Watch(self.peer.Descriptor(), 2) else {
+            panic("watch")
+        }
+        while nowMilliseconds() < until {
+            const ready = poller.Wait(10) else {
+                panic("wait")
+            }
+            self.app.Expire(nowMilliseconds())
+            self.peer.Expire(nowMilliseconds())
+            if ready.TimedOut continue
+            if ready.Token == 1 {
+                self.app.Dispatch() else reason {
+                    panic(reason)
+                }
+            }
+            if ready.Token == 2 {
+                self.peer.Dispatch() else reason {
+                    panic(reason)
+                }
+            }
+        }
+    }
+
+    fn WaitChange(&self, onApp bool) void {
+        const until = nowMilliseconds() + 5000
+        while nowMilliseconds() < until {
+            self.Pump(20)
+            if onApp && self.app.TakeChanged() return
+            if !onApp && self.peer.TakeChanged() return
+        }
+        panic("the selection change was not reported")
+    }
+
+    fn Drain(&self) void {
+        self.Pump(300)
+        discard self.app.TakeChanged()
+        discard self.peer.TakeChanged()
+    }
+
+    fn Finish(&self, onApp bool) own ClipboardRead {
+        const until = nowMilliseconds() + 5000
+        while nowMilliseconds() < until {
+            self.Pump(20)
+            if onApp {
+                match self.app.TakeRead() {
+                    Some(found): {
+                        return found
+                    }
+                    None: {}
+                }
+                continue
+            }
+            match self.peer.TakeRead() {
+                Some(found): {
+                    return found
+                }
+                None: {}
+            }
+        }
+        panic("the read never ended")
+    }
+}
+
+fn openBench(socket String) own clipBench {
+    const app = OpenClipboard(socket) else reason {
+        panic(reason)
+    }
+    const peer = OpenClipboard(socket) else reason {
+        panic(reason)
+    }
+    own clipBench { app = app peer = peer }
+}
+
+fn exactly(mime String) ClipWants {
+    var read = texts.NewList()
+    read.Append(text.Copy(mime))
+    var kinds = texts.NewList()
+    kinds.Append(text.Copy(mime))
+    ClipWants { Read = read As = kinds }
+}
+
+fn textOf(data bytes.Bytes) String {
+    match data.Text() {
+        Ok(found): text.Copy(found)
+        Err(error): ""
+    }
+}
+
+fn onlyItem(&read ClipboardRead) ClipItem {
+    var taken = read.Items.Taken()
+    expect(taken.Len() == 1)
+    match taken.Dequeue() {
+        Some(item): item
+        None: panic("no item")
+    }
+}
+
+test "the clipboard reads what a program selected" {
+    const started = startCompositor()
+    var compositor = match started {
+        Some(found): found
+        None: {
+            return
+        }
+    }
+    var bench = openBench(compositor.Socket)
+    bench.Drain()
+    var items = NoClipItems()
+    items.Add(ClipText(), bytes.FromText("hello"))
+    var offers = texts.NewList()
+    offers.Append("UTF8_STRING")
+    offers.Append("TEXT")
+    bench.app.setOffering(&items, offers, 0)
+    bench.WaitChange(false)
+    bench.peer.StartRead()
+    var read = bench.Finish(false)
+    expect(read.Failure == "")
+    const item = onlyItem(&read)
+    expect(item.Mime == ClipText())
+    expect(textOf(item.Data) == "hello")
+    bench.app.Close()
+    bench.peer.Close()
+    compositor.Stop()
+}
+
+test "what another device copied is served and not read back" {
+    const started = startCompositor()
+    var compositor = match started {
+        Some(found): found
+        None: {
+            return
+        }
+    }
+    var bench = openBench(compositor.Socket)
+    bench.Drain()
+    var items = NoClipItems()
+    items.Add(ClipText(), bytes.FromText("from the phone"))
+    const made = bytes.NewBuilder(3) else {
+        panic("builder")
+    }
+    var png = made
+    png.WriteByte(1) else {
+        panic("write")
+    }
+    png.WriteByte(2) else {
+        panic("write")
+    }
+    png.WriteByte(3) else {
+        panic("write")
+    }
+    const image = png.Finish() else {
+        panic("finish")
+    }
+    items.Add("image/png", image)
+    bench.peer.Set(&items)
+    bench.WaitChange(true)
+    bench.app.StartRead()
+    var back = bench.Finish(true)
+    expect(back.Failure == "")
+    expect(back.Items.Len() == 0)
+    bench.app.startWith(exactly("TEXT"))
+    var written = bench.Finish(true)
+    const served = onlyItem(&written)
+    expect(textOf(served.Data) == "from the phone")
+    bench.app.startWith(exactly("image/png"))
+    var picture = bench.Finish(true)
+    const shown = onlyItem(&picture)
+    expect(lengthOf(shown.Data) == 3)
+    bench.app.Close()
+    bench.peer.Close()
+    compositor.Stop()
+}
+
+test "a paste from provided items waits for the answer" {
+    const started = startCompositor()
+    var compositor = match started {
+        Some(found): found
+        None: {
+            return
+        }
+    }
+    var bench = openBench(compositor.Socket)
+    bench.Drain()
+    var items = NoClipItems()
+    items.Add(ClipText(), bytes.FromText("file:///a"))
+    bench.peer.SetWith(&items, 7)
+    bench.WaitChange(true)
+    bench.app.startWith(exactly("TEXT"))
+    var asked = collections.NewQueue<own ClipRequest>()
+    const until = nowMilliseconds() + 3000
+    while asked.Len() == 0 && nowMilliseconds() < until {
+        bench.Pump(20)
+        asked = bench.peer.TakeRequests()
+    }
+    expect(asked.Len() == 1)
+    match asked.Dequeue() {
+        Some(request): {
+            expect(request.Provider == 7 && request.Mime == "TEXT")
+            expect(textOf(request.Data) == "file:///a")
+            bench.peer.Answer(request.Token, bytes.FromText("file:///b"))
+        }
+        None: panic("no request")
+    }
+    var read = bench.Finish(true)
+    const item = onlyItem(&read)
+    expect(textOf(item.Data) == "file:///b")
+    bench.app.Close()
+    bench.peer.Close()
+    compositor.Stop()
+}
