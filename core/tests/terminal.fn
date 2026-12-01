@@ -1,0 +1,564 @@
+package sinty.core
+
+import gofiles
+import std.bytes
+import std.collections
+import std.format
+import std.fs
+import std.text
+import texts
+
+struct recordingDisplay implements ScreenDisplay {
+    lines texts.List
+    last own bytes.Bytes
+    draws u64
+
+    fn Clear(&self) void {}
+
+    fn Text(&self, line String, cx i64, cy i64, scale i64, color u32) void {
+        self.lines.Append(text.Copy(line))
+    }
+
+    fn Draw(&self, pixels bytes.Bytes, width u64, height u64) void {
+        self.last = copiedBytes(pixels)
+        self.draws += 1
+    }
+
+    // Returns the pairing code shown, without its space.
+    fn code(self) String {
+        var index = 0
+        var found = ""
+        while index < self.lines.Len() {
+            const line = self.lines.At(index)
+            if text.ByteLen(line) == 7 && texts.ByteAt(line, 3) == 32 {
+                found = texts.Slice(line, 0, 3) + texts.Slice(line, 4, 7)
+            }
+            index += 1
+        }
+        found
+    }
+}
+
+fn newDisplay() own recordingDisplay {
+    own recordingDisplay { lines = texts.NewList() last = bytes.FromText("") draws = 0 }
+}
+
+struct countingSink implements StreamSink {
+    events texts.List
+
+    fn MoveTo(&self, x u32, y u32, w u32, h u32) void {
+        if x == 65535 && y == 0 {
+            self.events.Append("move-top-right")
+        }
+    }
+
+    fn Button(&self, code u32, pressed bool) void {
+        self.events.Append("button")
+    }
+
+    fn Scroll(&self, vertical bool, steps i32) void {}
+
+    fn Key(&self, code u32, pressed bool) void {
+        self.events.Append("key")
+    }
+
+    fn Flush(&self) Result<void, String> {
+        .Ok
+    }
+}
+
+fn filled(count u64, pattern String) own bytes.Bytes {
+    const piece = texts.FromHex(pattern) else {
+        panic("hex")
+    }
+    const step = lengthOf(piece)
+    const made = bytes.NewBuilder(count * step) else {
+        panic("builder")
+    }
+    var out = made
+    var index u64 = 0
+    while index < count {
+        out.Write(piece) else {
+            panic("write")
+        }
+        index += 1
+    }
+    const finished = out.Finish() else {
+        panic("finish")
+    }
+    finished
+}
+
+fn changedAt(data bytes.Bytes, at u64, value u64) own bytes.Bytes {
+    const head = data.Slice(0, at) else {
+        panic("slice")
+    }
+    const tail = data.Slice(at + 1, lengthOf(data)) else {
+        panic("slice")
+    }
+    const made = bytes.NewBuilder(lengthOf(data)) else {
+        panic("builder")
+    }
+    var out = made
+    out.Write(head) else {
+        panic("write")
+    }
+    out.WriteByte(value) else {
+        panic("write")
+    }
+    out.Write(tail) else {
+        panic("write")
+    }
+    const finished = out.Finish() else {
+        panic("finish")
+    }
+    finished
+}
+
+fn frameOf(width u32, height u32, stride u64, data bytes.Bytes) own StreamFrame {
+    own StreamFrame { Width = width Height = height Stride = stride Pixels = copiedBytes(data) }
+}
+
+// Both ends of an open session.
+struct sessionPair {
+    core own Session
+    screen own Session
+
+    // Carries a message from the Core to the screen.
+    fn down(&self, kind u64, data bytes.Bytes) own Message {
+        const sealed = self.core.Seal(kind, data) else reason {
+            panic(reason)
+        }
+        const read = self.screen.Open(messageOf(sealed)) else error {
+            panic(DescribeSession(error))
+        }
+        read
+    }
+
+    // Carries a message from the screen to the Core.
+    fn up(&self, kind u64, data bytes.Bytes) own Message {
+        const sealed = self.screen.Seal(kind, data) else reason {
+            panic(reason)
+        }
+        const read = self.core.Open(messageOf(sealed)) else error {
+            panic(DescribeSession(error))
+        }
+        read
+    }
+}
+
+fn opened(screen Identity, core Identity, features texts.List, trustAll bool) own sessionPair {
+    const madeOpening = NewScreenOpening(screen, core.Public, "us", features, false) else r {
+        panic(r)
+    }
+    var opening = madeOpening
+    var accepting = NewCoreOpening(core)
+    var trusted = trustedScreens { id = screen.ID() name = "Kitchen" all = trustAll }
+    accepting.Open(sent(&opening.Outbox), &trusted) else error {
+        panic(DescribeSession(error))
+    }
+    const screenSide = opening.Answer(sent(&accepting.Outbox)) else error {
+        panic(DescribeSession(error))
+    }
+    const coreSide = accepting.Proof(sent(&opening.Outbox)) else error {
+        panic(DescribeSession(error))
+    }
+    own sessionPair { core = coreSide screen = screenSide }
+}
+
+fn pairedTerminal(&display recordingDisplay, core Identity, screen Identity) own Terminal {
+    var term = NewTerminal("Kitchen", "us", scratchDir("terminal-pair"))
+    term.W = 800
+    term.H = 480
+    const madeScreen = NewScreenPairing(screen, "Kitchen") else reason {
+        panic(reason)
+    }
+    var pairing = madeScreen
+    var coreSide = NewCorePairing(core, "My Core")
+    expect(shownStep(coreSide.Receive(sent(&pairing.Outbox))) == "wait")
+    expect(shownStep(pairing.Receive(sent(&coreSide.Outbox))) == "show")
+    term.ShowCode(&display, pairing.Code)
+    expect(shownStep(coreSide.Receive(sent(&pairing.Outbox))) == "ask")
+    expect(shownStep(coreSide.Answer(display.code())) == "wait")
+    expect(shownStep(pairing.Receive(sent(&coreSide.Outbox))) == "paired")
+    term.Paired(&display, pairing.Peer) else reason {
+        panic(reason)
+    }
+    term
+}
+
+test "a screen pairs, shows frames intact and sends input to the Core" {
+    const core = identity()
+    const screen = identity()
+    var display = newDisplay()
+    const term = pairedTerminal(&display, core, screen)
+    const kept = term.Core() else reason {
+        panic(reason)
+    }
+    expect(kept.Name == "My Core" && kept.ID == core.ID())
+    var ends = opened(screen, core, term.Features(), false)
+    expect(ends.core.Codecs.Len() == 2 && ends.core.Codecs.At(0) == "shown")
+    const madeSender = NewStreamSender(0, 0, .None) else reason {
+        panic(reason)
+    }
+    var sender = madeSender
+    const madeView = NewScreenView(.None) else reason {
+        panic(reason)
+    }
+    var viewer = madeView
+    const first = filled(7000, "010203ff")
+    const second = changedAt(first, 69 * 400 + 99 * 4, 9)
+    var round = 0
+    while round < 2 {
+        var frame = frameOf(100, 70, 400, first)
+        if round == 1 {
+            frame = frameOf(100, 70, 400, second)
+        }
+        round += 1
+        sender.Take()
+        const made = sender.Frame(frame) else reason {
+            panic(reason)
+        }
+        match made {
+            Some(out): {
+                const read = ends.down(out.Kind, out.Data)
+                const step = viewer.Received(&display, term, read.Kind, read.Payload) else r {
+                    panic(r)
+                }
+                expect(step.Shown && step.Drawn && step.Width == 100)
+            }
+            None: panic("a changed frame was not sent")
+        }
+    }
+    expect(display.draws == 2 && texts.Hex(display.last) == texts.Hex(second))
+    var events = collections.NewQueue<InputEvent>()
+    events.Enqueue(InputEvent { Kind = .Motion Code = 0 Value = 0 X = 65535 Y = 0 })
+    events.Enqueue(InputEvent { Kind = .Button Code = 272 Value = 1 X = 0 Y = 0 })
+    events.Enqueue(InputEvent { Kind = .Key Code = 30 Value = 1 X = 0 Y = 0 })
+    const encoded = EncodeInput($events) else reason {
+        panic(reason)
+    }
+    const input = ends.up(StreamInput(), encoded)
+    const read = sender.Received(input.Kind, input.Payload) else reason {
+        panic(reason)
+    }
+    var sink = countingSink { events = texts.NewList() }
+    var played = read
+    const toPlay = replace played.Events with collections.NewQueue<InputEvent>()
+    ApplyInput(&sink, $toPlay)
+    expect(sink.events.Len() == 3 && sink.events.At(0) == "move-top-right")
+    const stopped = StoppedNotice()
+    const notice = ends.down(stopped.Kind, stopped.Data)
+    const ended = viewer.Received(&display, term, notice.Kind, notice.Payload) else r {
+        panic(r)
+    }
+    expect(ended.Ended && !ended.Shown)
+    const madeAgain = NewScreenOpening(screen, core.Public, "us", term.Features(), false) else r {
+        panic(r)
+    }
+    var again = madeAgain
+    var refusing = NewCoreOpening(core)
+    var nobody = trustedScreens { id = "" name = "" all = false }
+    match refusing.Open(sent(&again.Outbox), &nobody) {
+        Ok: panic("a revoked screen was let in")
+        Err(error): expect(DescribeSession(error) == "this screen is not paired with the Core")
+    }
+    match again.Answer(sent(&refusing.Outbox)) {
+        Ok(found): panic("a revoked screen opened a session")
+        Err(error): {
+            expect(DescribeSession(error) == "this screen is not paired with the Core")
+            term.Removed(&display, kept)
+        }
+    }
+    expect(display.lines.At(display.lines.Len() - 3) == "This screen was removed from")
+}
+
+test "the paired Core is kept as Go's encoding/json writes it" {
+    var term = NewTerminal("TV", "us", scratchDir("terminal-json"))
+    const public = texts.FromHex(
+        "00070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9"
+    ) else {
+        panic("hex")
+    }
+    var core = peerOf("Kitchen <&> \"tv\"", public)
+    core.ID = "0123456789abcdef0123456789abcdef"
+    term.keep(core) else reason {
+        panic(reason)
+    }
+    const written = fs.ReadTextSync(term.State + "/core.json", 4096) else {
+        panic("read")
+    }
+    const want = "{\"ID\":\"0123456789abcdef0123456789abcdef\"," +
+        "\"Name\":\"Kitchen \\u003c\\u0026\\u003e \\\"tv\\\"\"," +
+        "\"Public\":\"AAcOFRwjKjE4P0ZNVFtiaXB3foWMk5qhqK+2vcTL0tk=\"}"
+    expect(written == want)
+    const read = term.Core() else reason {
+        panic(reason)
+    }
+    expect(read.Name == "Kitchen <&> \"tv\"" && texts.Hex(read.Public) == texts.Hex(public))
+    match term.Adopt(core) {
+        Ok: panic("a key that does not match its id was adopted")
+        Err(reason): expect(reason == "the Core key does not match its id")
+    }
+    term.Forget() else reason {
+        panic(reason)
+    }
+    match term.Core() {
+        Ok(found): panic("a forgotten Core was read")
+        Err(reason): expect(reason == "this screen is not paired with a Core")
+    }
+}
+
+struct copyingCoder implements StreamCoder {
+    calls u64
+    failAt u64
+    width u64
+    height u64
+
+    fn Encode(&self, pixels bytes.Bytes, stride u64) Result<own bytes.Bytes, String> {
+        self.calls += 1
+        if self.calls == self.failAt return .Err("codec gone")
+        const made = bytes.NewBuilder(self.width * self.height * 4) else {
+            return .Err("out of memory")
+        }
+        var out = made
+        var row u64 = 0
+        while row < self.height {
+            const line = pixels.Slice(row * stride, row * stride + self.width * 4) else {
+                return .Err("short frame")
+            }
+            out.Write(line) else {
+                return .Err("out of memory")
+            }
+            row += 1
+        }
+        const finished = out.Finish() else {
+            return .Err("out of memory")
+        }
+        .Ok(finished)
+    }
+
+    fn Format(self) u32 {
+        1414743380
+    }
+
+    fn Close(&self) void {}
+}
+
+struct copyingHardware implements StreamHardware {
+    failAt u64
+
+    fn Open(&self, width u32, height u32) Result<own StreamCoder, String> {
+        .Ok(own copyingCoder {
+            calls = 0
+            failAt = self.failAt
+            width = u64.From(width)
+            height = u64.From(height)
+        })
+    }
+}
+
+struct passingDecoder implements ScreenDecoder {
+    fn Decode(&self, data bytes.Bytes) Result<Option<own bytes.Bytes>, String> {
+        .Ok(.Some(copiedBytes(data)))
+    }
+
+    fn Close(&self) void {}
+}
+
+struct testDecoders implements ScreenDecoders {
+    fn Open(&self, wanted u32, width u64, height u64) Result<own ScreenDecoder, String> {
+        if wanted != 1414743380 return .Err("unknown format")
+        .Ok(own passingDecoder {})
+    }
+}
+
+fn trimmed(data bytes.Bytes, stride u64, width u64, height u64) own bytes.Bytes {
+    const made = bytes.NewBuilder(width * height * 4) else {
+        panic("builder")
+    }
+    var out = made
+    var row u64 = 0
+    while row < height {
+        const line = data.Slice(row * stride, row * stride + width * 4) else {
+            panic("slice")
+        }
+        out.Write(line) else {
+            panic("write")
+        }
+        row += 1
+    }
+    const finished = out.Finish() else {
+        panic("finish")
+    }
+    finished
+}
+
+// Streams two frames through a coder that breaks at a call, and returns
+// the kinds sent, how many coded frames were drawn, and the display.
+fn codecSession(failAt u64, &display recordingDisplay) String {
+    const core = identity()
+    const screen = identity()
+    var term = NewTerminal("TV", "us", scratchDir("terminal-codec"))
+    term.W = 800
+    term.H = 480
+    term.Codecs.Append("TEST")
+    var ends = opened(screen, core, term.Features(), true)
+    var hardware Option<own StreamHardware> = .None
+    if ends.core.Codecs.Contains("TEST") {
+        hardware = .Some(own copyingHardware { failAt = failAt })
+    }
+    const madeSender = NewStreamSender(0, 0, $hardware) else reason {
+        panic(reason)
+    }
+    var sender = madeSender
+    const decoders Option<own ScreenDecoders> = .Some(own testDecoders {})
+    const madeView = NewScreenView($decoders) else reason {
+        panic(reason)
+    }
+    var viewer = madeView
+    const first = filled(2400, "050607ff")
+    const second = changedAt(first, 31 * 300 + 63 * 4, 77)
+    var kinds = ""
+    var decoded = 0
+    var round = 0
+    while round < 2 {
+        var frame = frameOf(64, 32, 300, first)
+        if round == 1 {
+            frame = frameOf(64, 32, 300, second)
+        }
+        round += 1
+        const made = sender.Frame(frame) else reason {
+            panic(reason)
+        }
+        const out = match made {
+            Some(found): found
+            None: panic("nothing was sent")
+        }
+        if out.Kind == StreamCoded() {
+            kinds += "coded "
+            decoded += 1
+        } else {
+            kinds += "video "
+        }
+        const read = ends.down(out.Kind, out.Data)
+        const step = viewer.Received(&display, term, read.Kind, read.Payload) else r {
+            panic(r)
+        }
+        expect(step.Shown && step.Drawn)
+    }
+    expect(texts.Hex(display.last) == texts.Hex(trimmed(second, 300, 64, 32)))
+    sender.Close()
+    viewer.Close()
+    kinds + format.I32(decoded)
+}
+
+test "frames go through a hardware coder when both ends have one" {
+    var display = newDisplay()
+    expect(codecSession(0, &display) == "coded coded 2")
+}
+
+test "a coder that fails hands the stream back to tiles" {
+    var display = newDisplay()
+    expect(codecSession(2, &display) == "coded video 1")
+}
+
+test "a Core with one frame in flight waits until it is shown" {
+    const core = identity()
+    const screen = identity()
+    var features = texts.NewList()
+    features.Append(FeatureShown())
+    var ends = opened(screen, core, features, true)
+    const madeSender = NewStreamSender(0, 1, .None) else reason {
+        panic(reason)
+    }
+    var sender = madeSender
+    expect(sender.Ready())
+    sender.Take()
+    const made = sender.Frame(frameOf(64, 32, 256, filled(2048, "000607ff"))) else r {
+        panic(r)
+    }
+    match made {
+        Some(out): expect(out.Kind == StreamVideo())
+        None: panic("first frame")
+    }
+    expect(!sender.Ready())
+    const shown = ends.up(StreamShown(), bytes.FromText(""))
+    const read = sender.Received(shown.Kind, shown.Payload) else reason {
+        panic(reason)
+    }
+    expect(!read.Carried && sender.Ready())
+}
+
+test "an input-only screen learns the desktop size and its approaches reach the Core" {
+    const core = identity()
+    const screen = identity()
+    var term = NewTerminal("", "", scratchDir("terminal-input"))
+    term.InputOnly = true
+    var desk = peerOf("Desk", core.Public)
+    term.Adopt(desk) else reason {
+        panic(reason)
+    }
+    const features = term.Features()
+    expect(features.Len() == 1 && features.At(0) == "input-only")
+    var ends = opened(screen, core, features, true)
+    expect(ends.core.Codecs.Contains(FeatureInput()))
+    const size = ends.down(StreamSize(), SizeMessage(1920, 1080))
+    const sized = SizeEvent(size.Kind, size.Payload) else reason {
+        panic(reason)
+    }
+    expect(sized.Sized && sized.Width == 1920 && sized.Height == 1080)
+    const madeSender = NewStreamSender(0, 0, .None) else reason {
+        panic(reason)
+    }
+    var sender = madeSender
+    var events = collections.NewQueue<InputEvent>()
+    events.Enqueue(InputEvent { Kind = .Approach Code = 0 Value = 500 X = 65535 Y = 0 })
+    events.Enqueue(InputEvent { Kind = .Motion Code = 0 Value = 0 X = 65535 Y = 0 })
+    const encoded = EncodeInput($events) else reason {
+        panic(reason)
+    }
+    const input = ends.up(StreamInput(), encoded)
+    const madeRead = sender.Received(input.Kind, input.Payload) else reason {
+        panic(reason)
+    }
+    var read = madeRead
+    match read.Approaches.Dequeue() {
+        Some(found): {
+            expect(found.Side == 0 && found.Position == 1.0 && found.Progress == 0.5)
+        }
+        None: panic("the approach never reached the Core")
+    }
+    var sink = countingSink { events = texts.NewList() }
+    const toPlay = replace read.Events with collections.NewQueue<InputEvent>()
+    ApplyInput(&sink, $toPlay)
+    expect(sink.events.Contains("move-top-right"))
+    const resized = ends.down(StreamSize(), SizeMessage(1280, 720))
+    const waited = WaitEvent(resized.Kind, resized.Payload)
+    expect(waited.Sized && waited.Width == 1280 && waited.Height == 720)
+    match SizeEvent(StreamSize(), bytes.FromText("bad")) {
+        Ok(found): panic("a damaged size was read")
+        Err(reason): expect(reason == "the Core did not say how large its desktop is")
+    }
+    expect(WaitEvent(StreamNotice(), bytes.FromText("stopped")).Ended)
+}
+
+test "an input-only session carries the clipboard both ways" {
+    const core = identity()
+    const screen = identity()
+    var features = texts.NewList()
+    features.Append(FeatureInput())
+    var ends = opened(screen, core, features, true)
+    const madeSender = NewStreamSender(0, 0, .None) else reason {
+        panic(reason)
+    }
+    var sender = madeSender
+    const up = ends.up(StreamClip(), bytes.FromText("from the laptop"))
+    const atCore = sender.Received(up.Kind, up.Payload) else reason {
+        panic(reason)
+    }
+    expect(atCore.Carried && texts.Lossy(atCore.Data) == "from the laptop")
+    const down = ends.down(StreamClip(), bytes.FromText("from the core"))
+    const atScreen = WaitEvent(down.Kind, down.Payload)
+    expect(atScreen.Carried && texts.Lossy(down.Payload) == "from the core")
+}

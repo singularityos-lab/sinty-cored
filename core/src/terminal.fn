@@ -1,0 +1,477 @@
+package sinty.core
+
+import gofiles
+import gojson
+import linux
+import pixels
+import std.bytes
+import std.fs
+import std.text
+import texts
+
+// Returns why a screen that is not paired cannot open a session.
+fn NotPaired() String {
+    "this screen is not paired with a Core"
+}
+
+// Returns why a session ended before the Core said its size.
+fn NoSize() String {
+    "the Core did not say how large its desktop is"
+}
+
+// Returns why a frame could not be read.
+fn BadFrame() String {
+    "damaged video frame"
+}
+
+// Returns why a session ended when the Core stopped it.
+fn Ended() String {
+    "EOF"
+}
+
+// Where a screen shows text and frames.
+contract ScreenDisplay {
+    // Clears the screen.
+    fn Clear(&self) void
+    // Writes a line centred on cx, cy at a scale and a colour.
+    fn Text(&self, line String, cx i64, cy i64, scale i64, color u32) void
+    // Shows a frame of four-byte pixels.
+    fn Draw(&self, pixels bytes.Bytes, width u64, height u64) void
+}
+
+// A hardware decoder of the frames a Core codes.
+contract ScreenDecoder {
+    // Decodes coded data; nothing when no picture is ready yet.
+    fn Decode(&self, data bytes.Bytes) Result<Option<own bytes.Bytes>, String>
+    // Lets the hardware go.
+    fn Close(&self) void
+}
+
+// Opens hardware decoders for a format and size.
+contract ScreenDecoders {
+    // Opens a decoder.
+    fn Open(&self, format u32, width u64, height u64) Result<own ScreenDecoder, String>
+}
+
+// A screen of a Core: its name, keyboard layout, where it keeps the Core
+// it paired with, its size and what it can decode.
+struct Terminal {
+    // Holds the name it shows the Core.
+    Name String
+    // Holds the keyboard layout it asks for.
+    Layout String
+    // Holds the folder it keeps the paired Core in.
+    State String
+    // Holds the width of the screen.
+    W i64
+    // Holds the height of the screen.
+    H i64
+    // Holds the hardware formats it can decode.
+    Codecs texts.List
+    // Tells whether it only sends input.
+    InputOnly bool
+    pinned own Peer
+    hasPinned bool
+
+    // Uses this Core instead of the one kept in State.
+    fn Pin(&self, core Peer) void {
+        self.pinned = peerOf(core.Name, core.Public)
+        self.pinned.ID = text.Copy(core.ID)
+        self.hasPinned = true
+    }
+
+    fn corePath(self) String {
+        self.State + "/core.json"
+    }
+
+    // Returns the Core this screen paired with.
+    fn Core(self) Result<own Peer, String> {
+        if self.hasPinned {
+            var copied = peerOf(self.pinned.Name, self.pinned.Public)
+            copied.ID = text.Copy(self.pinned.ID)
+            return .Ok(copied)
+        }
+        const content = fs.ReadTextSync(self.corePath(), 1048576) else {
+            return .Err(NotPaired())
+        }
+        const read = DecodeFields(
+            bytes.FromText(content),
+            "terminal.paired",
+            "ID Name",
+            "Public",
+            ""
+        ) else {
+            return .Err(NotPaired())
+        }
+        const public = read.Bytes("Public")
+        if lengthOf(public) != 32 return .Err(NotPaired())
+        var core = peerOf(read.Text("Name"), public)
+        core.ID = read.Text("ID")
+        .Ok(core)
+    }
+
+    // Forgets the Core this screen paired with.
+    fn Forget(self) Result<void, String> {
+        const path = self.corePath()
+        linux.RemovePath(path) else error {
+            return .Err(gofiles.PathFailure("remove", path, error))
+        }
+        .Ok
+    }
+
+    // Takes a Core as paired without pairing, as an installer that already
+    // knows it does.
+    fn Adopt(self, core Peer) Result<void, String> {
+        if lengthOf(core.Public) != 32 || IdOf(core.Public) != core.ID {
+            return .Err("the Core key does not match its id")
+        }
+        self.keep(core)
+    }
+
+    fn keep(self, core Peer) Result<void, String> {
+        var writer = gojson.NewWriter()
+        writer.Open()
+        writer.Key("ID")
+        writer.Text(core.ID)
+        writer.Key("Name")
+        writer.Text(core.Name)
+        writer.Key("Public")
+        writer.Bytes(core.Public)
+        writer.Close()
+        const data = writer.Compact() else reason {
+            return .Err(reason)
+        }
+        gofiles.MakeAll(self.State, 448) else reason {
+            return .Err(reason)
+        }
+        const temporary = self.corePath() + ".new"
+        gofiles.WriteFileMode(temporary, bytes.FromText(data), 384) else reason {
+            return .Err(reason)
+        }
+        const path = self.corePath()
+        linux.Rename(temporary, path) else error {
+            const reason = linux.ErrorText(linux.ErrorNumber(error))
+            return .Err("rename " + temporary + " " + path + ": " + reason)
+        }
+        .Ok
+    }
+
+    // Shows up to three lines in the middle of the screen, the second
+    // three times as large.
+    fn Message(self, &display ScreenDisplay, first String, second String, third String) void {
+        display.Clear()
+        var scale = self.W / 200
+        if scale < 2 {
+            scale = 2
+        }
+        display.Text(first, self.W / 2, self.H / 2 - scale * 16, scale, 4294967295)
+        display.Text(second, self.W / 2, self.H / 2, scale * 3, 4294967295)
+        display.Text(third, self.W / 2, self.H / 2 + scale * 16, scale, 4294967295)
+    }
+
+    // Shows the code to type on the Core while pairing.
+    fn ShowCode(self, &display ScreenDisplay, code String) void {
+        const spaced = texts.Slice(code, 0, 3) + " " + texts.Slice(code, 3, text.ByteLen(code))
+        self.Message(&display, "Enter this code on your Sinty Core", spaced, self.Name)
+    }
+
+    // Says that pairing did not finish.
+    fn PairingFailed(self, &display ScreenDisplay) void {
+        self.Message(&display, "Pairing did not finish", "", "Try again from Settings on the Core")
+    }
+
+    // Keeps the Core a pairing ended with and says so.
+    fn Paired(self, &display ScreenDisplay, core Peer) Result<void, String> {
+        self.keep(core) else reason {
+            return .Err(reason)
+        }
+        self.Message(&display, "Paired with", core.Name, "")
+        .Ok
+    }
+
+    // Says that the Core no longer trusts this screen.
+    fn Removed(self, &display ScreenDisplay, core Peer) void {
+        self.Message(
+            &display,
+            "This screen was removed from",
+            core.Name,
+            "Pair it again from Settings on the Core"
+        )
+    }
+
+    // Lists the features a session asks for: the codecs, then shown and
+    // split tiles, or only input.
+    fn Features(self) texts.List {
+        var out = texts.NewList()
+        if self.InputOnly {
+            out.Append(FeatureInput())
+            return out
+        }
+        var index = 0
+        while index < self.Codecs.Len() {
+            out.Append(text.Copy(self.Codecs.At(index)))
+            index += 1
+        }
+        out.Append(FeatureShown())
+        out.Append(FeatureSplit())
+        out
+    }
+}
+
+// Makes a screen that keeps its Core in a folder.
+fn NewTerminal(name String, layout String, state String) own Terminal {
+    own Terminal {
+        Name = text.Copy(name)
+        Layout = text.Copy(layout)
+        State = text.Copy(state)
+        W = 0
+        H = 0
+        Codecs = texts.NewList()
+        InputOnly = false
+        pinned = peerOf("", bytes.FromText(""))
+        hasPinned = false
+    }
+}
+
+// What a message from the Core did to the screen.
+struct ViewStep {
+    // Tells whether to answer that the frame was shown.
+    Shown bool
+    // Tells whether a frame was drawn.
+    Drawn bool
+    // Holds the width of the frame drawn.
+    Width u64
+    // Holds the height of the frame drawn.
+    Height u64
+    // Tells whether the Core stopped showing this screen.
+    Ended bool
+}
+
+fn viewStep(shown bool, drawn bool, width u64, height u64) ViewStep {
+    ViewStep { Shown = shown Drawn = drawn Width = width Height = height Ended = false }
+}
+
+// Shows the frames a Core sends, in tiles or through a hardware decoder.
+struct ScreenView {
+    tiles own TileDecoder
+    decoders Option<own ScreenDecoders>
+    hasDecoders bool
+    decoder Option<own ScreenDecoder>
+    hasDecoder bool
+    format u32
+    width u64
+    height u64
+    // Tells whether the hardware failed, so the next session should not
+    // ask for codecs.
+    CodecsFailed bool
+
+    fn closeDecoder(&self) void {
+        const gone = replace self.decoder with .None
+        self.hasDecoder = false
+        match gone {
+            Some(found): {
+                var closing = found
+                closing.Close()
+            }
+            None: {}
+        }
+    }
+
+    // Lets the hardware go, as when the session ends.
+    fn Close(&self) void {
+        self.closeDecoder()
+    }
+
+    fn openDecoder(&self, frame CodedFrame) Result<void, String> {
+        self.closeDecoder()
+        const taken = replace self.decoders with .None
+        var decoders = match taken {
+            Some(found): found
+            None: {
+                return .Err(BadFrame())
+            }
+        }
+        const opened = decoders.Open(frame.Format, frame.Width, frame.Height)
+        self.decoders = .Some(decoders)
+        match opened {
+            Ok(decoder): {
+                self.decoder = .Some(decoder)
+                self.hasDecoder = true
+                self.format = frame.Format
+                self.width = frame.Width
+                self.height = frame.Height
+                .Ok
+            }
+            Err(reason): {
+                self.CodecsFailed = true
+                .Err(reason)
+            }
+        }
+    }
+
+    fn decoded(&self, frame CodedFrame) Result<Option<own bytes.Bytes>, String> {
+        const taken = replace self.decoder with .None
+        var decoder = match taken {
+            Some(found): found
+            None: {
+                return .Err(BadFrame())
+            }
+        }
+        const result = decoder.Decode(frame.Data)
+        self.decoder = .Some(decoder)
+        match result {
+            Ok(found): .Ok(found)
+            Err(reason): {
+                self.CodecsFailed = true
+                .Err(reason)
+            }
+        }
+    }
+
+    fn coded(&self, &display ScreenDisplay, data bytes.Bytes) Result<ViewStep, String> {
+        const frame = match ParseCoded(data) {
+            Some(found): found
+            None: {
+                return .Err(BadFrame())
+            }
+        }
+        if !self.hasDecoders return .Err(BadFrame())
+        const fresh = !self.hasDecoder || frame.Format != self.format ||
+            frame.Width != self.width || frame.Height != self.height
+        if fresh {
+            self.openDecoder(frame) else reason {
+                return .Err(reason)
+            }
+        }
+        const picture = self.decoded(frame) else reason {
+            return .Err(reason)
+        }
+        match picture {
+            Some(found): {
+                display.Draw(found, frame.Width, frame.Height)
+                .Ok(viewStep(true, true, frame.Width, frame.Height))
+            }
+            None: .Ok(viewStep(true, false, 0, 0))
+        }
+    }
+
+    fn video(&self, &display ScreenDisplay, data bytes.Bytes) Result<ViewStep, String> {
+        const drawn = self.tiles.Decode(data) else reason {
+            return .Err(reason)
+        }
+        const width = u64.From(self.tiles.Screen.Width())
+        const height = u64.From(self.tiles.Screen.Height())
+        const shown = self.tiles.Screen.Pixels() else error {
+            return .Err(pixels.Describe(error))
+        }
+        display.Draw(shown, width, height)
+        .Ok(viewStep(true, true, width, height))
+    }
+
+    // Takes a message from the Core: draws a frame and asks to say it
+    // was shown, or tells that the Core stopped. Other kinds are
+    // ignored.
+    fn Received(
+        &self,
+        &display ScreenDisplay,
+        terminal Terminal,
+        kind u64,
+        data bytes.Bytes
+    ) Result<ViewStep, String> {
+        if kind == StreamCoded() return self.coded(&display, data)
+        if kind == StreamVideo() return self.video(&display, data)
+        if kind == StreamNotice() {
+            terminal.Message(&display, "The Core stopped showing this screen", "", "")
+            var ended = viewStep(false, false, 0, 0)
+            ended.Ended = true
+            return .Ok(ended)
+        }
+        .Ok(viewStep(false, false, 0, 0))
+    }
+}
+
+// Starts showing frames, with hardware decoders when there are any.
+fn NewScreenView($decoders Option<own ScreenDecoders>) Result<own ScreenView, String> {
+    const present = decodersPresent(decoders)
+    const tiles = NewTileDecoder() else reason {
+        return .Err(reason)
+    }
+    .Ok(own ScreenView {
+        tiles = tiles
+        decoders = decoders
+        hasDecoders = present
+        decoder = .None
+        hasDecoder = false
+        format = 0
+        width = 0
+        height = 0
+        CodecsFailed = false
+    })
+}
+
+fn decodersPresent(decoders Option<own ScreenDecoders>) bool {
+    match decoders {
+        Some(found): true
+        None: false
+    }
+}
+
+// What a message says while a screen waits for the size of the desktop
+// or for the session to go on.
+struct SessionEvent {
+    // Tells whether a size came.
+    Sized bool
+    // Holds the width.
+    Width u64
+    // Holds the height.
+    Height u64
+    // Tells whether the Core ended the session.
+    Ended bool
+    // Tells whether the message is carried through as it is.
+    Carried bool
+}
+
+// Reads a message while waiting, as Go's Session.Wait does: a notice
+// ends, a size is passed on, carried kinds go through, the rest is
+// ignored.
+fn WaitEvent(kind u64, data bytes.Bytes) SessionEvent {
+    var out = SessionEvent { Sized = false Width = 0 Height = 0 Ended = false Carried = false }
+    if kind == StreamNotice() {
+        out.Ended = true
+        return out
+    }
+    if kind == StreamSize() {
+        match ParseSize(data) {
+            Some(found): {
+                out.Sized = true
+                out.Width = found.Width
+                out.Height = found.Height
+            }
+            None: {}
+        }
+        return out
+    }
+    out.Carried = StreamCarried(kind)
+    out
+}
+
+// Reads a message while waiting for the size, as Go's Session.Size
+// does: a damaged size fails, a notice ends, the rest is skipped.
+fn SizeEvent(kind u64, data bytes.Bytes) Result<SessionEvent, String> {
+    var out = SessionEvent { Sized = false Width = 0 Height = 0 Ended = false Carried = false }
+    if kind == StreamNotice() {
+        out.Ended = true
+        return .Ok(out)
+    }
+    if kind != StreamSize() return .Ok(out)
+    const size = match ParseSize(data) {
+        Some(found): found
+        None: {
+            return .Err(NoSize())
+        }
+    }
+    out.Sized = true
+    out.Width = size.Width
+    out.Height = size.Height
+    .Ok(out)
+}
