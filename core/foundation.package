@@ -5,12 +5,13 @@ language 1
 source src
 test_source tests
 dependency crypto ^0.1.1 registry foundation
-dependency gofiles ^0.1.0 registry foundation
+dependency gofiles ^0.1.2 registry foundation
 dependency flate ^0.1.0 registry foundation
 dependency gojson ^0.1.0 registry foundation
 dependency reals ^0.1.1 registry foundation
+dependency tar ^0.1.0 registry foundation
 dependency pixels ^0.1.0 registry foundation
 dependency linux ^0.1.37 registry foundation
 dependency recoverycode ^0.1.0 registry foundation
 dependency sintytpm ^0.1.0 registry foundation
-dependency texts ^0.1.9 registry foundation
+dependency texts ^0.1.10 registry foundation

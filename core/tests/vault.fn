@@ -122,7 +122,7 @@ fn noChip() own chipTPM {
     own chipTPM { name = "" missing = true broken = false }
 }
 
-fn vaultDir(name String) String {
+fn scratchDir(name String) String {
     var base = "/tmp"
     match env.Get("TMPDIR") {
         Ok(found): match found {
@@ -133,7 +133,7 @@ fn vaultDir(name String) String {
         }
         Err(problem): {}
     }
-    const path = base + "/sinty-core-vault-" + name
+    const path = base + "/sinty-core-" + name
     // A directory left by an earlier run is cleared first.
     discard fs.RemoveTree(path, 1024, 8)
     gofiles.MakeAll(path, 448) else reason {
@@ -157,7 +157,7 @@ fn loadFailure($result Result<own Kept, VaultError>) String {
 }
 
 test "the identity persists in a file of mode 0600" {
-    const dir = vaultDir("persists") + "/state"
+    const dir = scratchDir("vault-persists") + "/state"
     var store = NewPlainStore(dir)
     const first = loaded(store.Load())
     expect(!first.Sealed)
@@ -170,7 +170,7 @@ test "the identity persists in a file of mode 0600" {
 }
 
 test "the identity is sealed in the TPM and not left in the clear" {
-    const dir = vaultDir("sealed")
+    const dir = scratchDir("vault-sealed")
     var store = NewStore(dir, chip("chip"))
     const first = loaded(store.Load())
     expect(first.Sealed)
@@ -184,7 +184,7 @@ test "the identity is sealed in the TPM and not left in the clear" {
 }
 
 test "a plain identity moves into the TPM" {
-    const dir = vaultDir("moves")
+    const dir = scratchDir("vault-moves")
     var plain = NewPlainStore(dir)
     const old = loaded(plain.Load())
     var store = NewStore(dir, chip("chip"))
@@ -194,7 +194,7 @@ test "a plain identity moves into the TPM" {
 }
 
 test "without a TPM the file is kept" {
-    const dir = vaultDir("missing")
+    const dir = scratchDir("vault-missing")
     var store = NewStore(dir, noChip())
     const kept = loaded(store.Load())
     expect(!kept.Sealed)
@@ -202,7 +202,7 @@ test "without a TPM the file is kept" {
 }
 
 test "a broken TPM keeps the file until it works" {
-    const dir = vaultDir("broken")
+    const dir = scratchDir("vault-broken")
     var store = NewStore(dir, brokenChip("chip"))
     const first = loaded(store.Load())
     expect(!first.Sealed)
@@ -212,7 +212,7 @@ test "a broken TPM keeps the file until it works" {
 }
 
 test "the TPM comes back after a failed start" {
-    const dir = vaultDir("back")
+    const dir = scratchDir("vault-back")
     var working = NewStore(dir, chip("chip"))
     const first = loaded(working.Load())
     var broken = NewStore(dir, brokenChip("chip"))
@@ -228,7 +228,7 @@ test "the TPM comes back after a failed start" {
 }
 
 test "a cleared TPM loses the identity until a backup brings it back" {
-    const dir = vaultDir("cleared")
+    const dir = scratchDir("vault-cleared")
     var before = NewStore(dir, chip("chip"))
     const first = loaded(before.Load())
     var store = NewStore(dir, chip("cleared"))
@@ -254,7 +254,7 @@ fn restoreFailure($result Result<own Contents, VaultError>) String {
 }
 
 test "a backup opens with its code, typed any way, and nothing else" {
-    var store = NewPlainStore(vaultDir("backup"))
+    var store = NewPlainStore(scratchDir("vault-backup"))
     const kept = loaded(store.Load())
     var ids = texts.NewList()
     ids.Append("aa")
@@ -356,7 +356,7 @@ test "backups made here are written for Go to check" {
         report += "backup " + made.Code + " " + texts.Hex(made.Data) + " "
         report += texts.Hex(read.document()) + "\n"
     }
-    const out = vaultDir("report") + "/backups.txt"
+    const out = scratchDir("vault-report") + "/backups.txt"
     gofiles.WriteFileMode(out, bytes.FromText(report), 420) else reason {
         panic(reason)
     }

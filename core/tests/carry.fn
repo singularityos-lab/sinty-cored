@@ -1,0 +1,270 @@
+package sinty.core
+
+import gofiles
+import linux
+import std.bytes
+import std.env
+import std.fs
+import std.text
+import tar
+import texts
+
+fn writeFile(path String, content String, mode u32) void {
+    gofiles.WriteFileMode(path, bytes.FromText(content), mode) else reason {
+        panic(reason)
+    }
+}
+
+fn readText(path String) String {
+    const content = fs.ReadTextSync(path, 16777216) else {
+        return "missing"
+    }
+    content
+}
+
+fn bigContent() String {
+    var piece = "0123456789abcdef"
+    while text.ByteLen(piece) < 4194304 {
+        piece = piece + piece
+    }
+    texts.Slice(piece, 0, 3145745)
+}
+
+fn sampleTree(root String) void {
+    gofiles.MakeAll(root + "/src/Photos/trip", 493) else reason {
+        panic(reason)
+    }
+    writeFile(root + "/src/Photos/a.jpg", "a", 420)
+    writeFile(root + "/src/Photos/trip/b.jpg", "b", 384)
+    writeFile(root + "/src/Photos/big.bin", bigContent(), 416)
+    writeFile(root + "/src/report final.pdf", "pdf", 416)
+    linux.SymbolicLink("/etc/passwd", root + "/src/Photos/link") else {
+        panic("link")
+    }
+}
+
+fn pumped(&server CarryServer, &fetcher CarryFetcher) CarryDone {
+    while true {
+        const part = match server.NextPart() {
+            Some(found): found
+            None: {
+                break
+            }
+        }
+        match fetcher.Deliver(part, 0) {
+            Some(done): {
+                return done
+            }
+            None: {}
+        }
+    }
+    carryFailure(0, "nothing arrived")
+}
+
+fn fetched(root String, uri String, allow bool) CarryDone {
+    var server = NewCarryServer()
+    if allow {
+        var allowed = texts.NewList()
+        allowed.Append(text.Copy(uri))
+        server.Allow(allowed)
+    }
+    var fetcher = NewCarryFetcher(root + "/received", NoCarryOwner())
+    const request = fetcher.Start(uri, 0) else reason {
+        panic(reason)
+    }
+    server.Serve(request.Message)
+    pumped(&server, &fetcher)
+}
+
+test "a file and a folder arrive whole and links stay behind" {
+    const root = scratchDir("carry-whole")
+    sampleTree(root)
+    const file = fetched(root, CarryFileURI(root + "/src/report final.pdf"), true)
+    expect(!file.Failed && text.EndsWith(file.Path, "/report final.pdf"))
+    expect(readText(file.Path) == "pdf")
+    const folder = fetched(root, CarryFileURI(root + "/src/Photos"), true)
+    expect(!folder.Failed && text.EndsWith(folder.Path, "/Photos"))
+    expect(readText(folder.Path + "/a.jpg") == "a")
+    expect(readText(folder.Path + "/trip/b.jpg") == "b")
+    expect(readText(folder.Path + "/big.bin") == bigContent())
+    match linux.LinkStatus(folder.Path + "/link") {
+        Ok(found): panic("a symbolic link was carried")
+        Err(error): {}
+    }
+}
+
+test "what was not offered is refused" {
+    const root = scratchDir("carry-refused")
+    sampleTree(root)
+    const refused = fetched(root, CarryFileURI(root + "/src/report final.pdf"), false)
+    expect(refused.Failed && refused.Failure == "the other device did not offer that file")
+}
+
+fn archiveNamed(name String) own bytes.Bytes {
+    var writer = tar.NewWriter()
+    var header = tar.Empty()
+    header.Name = text.Copy(name)
+    header.Mode = 420
+    header.Size = 1
+    const head = writer.Next(header) else error {
+        panic(tar.Describe(error))
+    }
+    writer.Accept(1) else error {
+        panic(tar.Describe(error))
+    }
+    const end = writer.Close() else error {
+        panic(tar.Describe(error))
+    }
+    const start = Joined(head, bytes.FromText("x")) else {
+        panic("join")
+    }
+    const whole = Joined(start, end) else {
+        panic("join")
+    }
+    whole
+}
+
+test "archives that lead out of their folder are refused" {
+    const names = texts.Fields("../evil /etc/evil a/../../evil")
+    var index = 0
+    while index < names.Len() {
+        const root = scratchDir("carry-unsafe")
+        gofiles.MakeAll(root + "/in", 448) else reason {
+            panic(reason)
+        }
+        const part = gofiles.CreateTemporary(root, ".part-") else reason {
+            panic(reason)
+        }
+        gofiles.WriteAll(part.Descriptor, part.Path, archiveNamed(names.At(index))) else r {
+            panic(r)
+        }
+        const waiting = carryWaiting {
+            id = 1
+            dir = root + "/in"
+            part = text.Copy(part.Path)
+            descriptor = part.Descriptor
+            deadline = 0
+        }
+        const ended = unpacked(waiting, NoCarryOwner())
+        discardPart(part.Descriptor, part.Path)
+        expect(ended.Failed)
+        expect(readText(root + "/evil") == "missing")
+        index += 1
+    }
+}
+
+fn localPath(uri String) String {
+    match CarryLocalPath(uri) {
+        Some(found): found
+        None: "none"
+    }
+}
+
+test "file addresses read and write as Go's net/url does" {
+    expect(localPath("file:///home/me/a%20b.txt") == "/home/me/a b.txt")
+    expect(localPath("file://localhost/home/me/c.txt") == "/home/me/c.txt")
+    expect(localPath("file://me@localhost/x") == "/x")
+    expect(localPath("FILE:///a/../b") == "/b")
+    expect(localPath("file:/x?q#f") == "/x")
+    expect(localPath("https://example.com/a") == "none")
+    expect(localPath("file://other/home/a") == "none")
+    expect(localPath("file:relative") == "none")
+    expect(localPath("file:///bad%zz") == "none")
+    expect(CarryFileURI("/home/me/a b.txt") == "file:///home/me/a%20b.txt")
+}
+
+test "a fetch that hears nothing for two minutes stalls" {
+    const root = scratchDir("carry-stall")
+    var fetcher = NewCarryFetcher(root + "/received", NoCarryOwner())
+    const request = fetcher.Start("file:///nowhere", 1000) else reason {
+        panic(reason)
+    }
+    expect(request.Id == 1)
+    match fetcher.Deadline() {
+        Some(when): expect(when == 1000 + CarryWait())
+        None: panic("no deadline")
+    }
+    expect(fetcher.Expire(CarryWait()).Len() == 0)
+    var expired = fetcher.Expire(1000 + CarryWait())
+    match expired.Dequeue() {
+        Some(done): {
+            expect(done.Failed)
+            expect(done.Failure == "the other device stopped sending the file")
+        }
+        None: panic("nothing expired")
+    }
+}
+
+fn servedHex(uri String, allow bool) String {
+    var server = NewCarryServer()
+    if allow {
+        var allowed = texts.NewList()
+        allowed.Append(text.Copy(uri))
+        server.Allow(allowed)
+    }
+    const ask = CarryAsk(1, uri) else reason {
+        panic(reason)
+    }
+    server.Serve(ask)
+    var out = ""
+    while true {
+        match server.NextPart() {
+            Some(part): {
+                out += texts.Hex(part) + "\n"
+            }
+            None: {
+                break
+            }
+        }
+    }
+    out
+}
+
+test "parts match the Go service byte for byte when its tree is given" {
+    const tree = match env.Get("CARRY_TREE") {
+        Ok(found): match found {
+            Some(value): value
+            None: {
+                return
+            }
+        }
+        Err(problem): {
+            return
+        }
+    }
+    const names = texts.Fields("folder file refused")
+    const paths = texts.Fields("Photos report%20final.pdf report%20final.pdf")
+    var index = 0
+    while index < names.Len() {
+        const uri = "file://" + tree + "/src/" + paths.At(index)
+        const ours = servedHex(uri, names.At(index) != "refused")
+        expect(ours == readText(tree + "/go-" + names.At(index) + ".txt"))
+        writeFile(tree + "/fdn-" + names.At(index) + ".txt", ours, 420)
+        index += 1
+    }
+    var fetcher = NewCarryFetcher(tree + "/recv-fdn", NoCarryOwner())
+    const request = fetcher.Start("file:///whatever", 0) else reason {
+        panic(reason)
+    }
+    expect(request.Id == 1)
+    const lines = texts.Lines(readText(tree + "/go-folder.txt"))
+    var done = carryFailure(0, "nothing arrived")
+    var line = 0
+    while line < lines.Len() {
+        if lines.At(line) != "" {
+            const part = texts.FromHex(lines.At(line)) else {
+                panic("hex")
+            }
+            match fetcher.Deliver(part, 0) {
+                Some(found): {
+                    done = found
+                }
+                None: {}
+            }
+        }
+        line += 1
+    }
+    expect(!done.Failed)
+    expect(readText(done.Path + "/trip/b.jpg") == "b")
+    expect(readText(done.Path + "/big.bin") == bigContent())
+}

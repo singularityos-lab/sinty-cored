@@ -1,0 +1,906 @@
+package sinty.core
+
+import gofiles
+import linux
+import std.bytes
+import std.collections
+import std.text
+import tar
+import texts
+
+fn carryChunk() u64 {
+    1048576
+}
+
+fn carryLast() u64 {
+    1
+}
+
+fn carryFailed() u64 {
+    2
+}
+
+// Returns how long a fetch waits for the next part, in microseconds.
+fn CarryWait() i64 {
+    120000000
+}
+
+fn carryRefused() String {
+    "the other device did not offer that file"
+}
+
+fn carryStalled() String {
+    "the other device stopped sending the file"
+}
+
+fn carryUnsafe() String {
+    "unsafe path in a received archive"
+}
+
+// Asks the other device for the file behind an address, under an id.
+fn CarryAsk(id u32, uri String) Result<own bytes.Bytes, String> {
+    const made = bytes.NewBuilder(u64.From(text.ByteLen(uri)) + 4) else {
+        return .Err("out of memory")
+    }
+    var out = made
+    putBig32(&out, u64.From(id)) else {
+        return .Err("out of memory")
+    }
+    out.Write(bytes.FromText(uri)) else {
+        return .Err("out of memory")
+    }
+    const finished = out.Finish() else {
+        return .Err("out of memory")
+    }
+    .Ok(finished)
+}
+
+// Turns a file address into a local path, as Go reads it with url.Parse:
+// only `file:` addresses with no host or `localhost` and an absolute
+// path are local.
+fn CarryLocalPath(uri String) Option<String> {
+    const size = text.ByteLen(uri)
+    var index u64 = 0
+    while index < size {
+        const code = texts.ByteAt(uri, index)
+        if code < 32 || code == 127 return .None
+        index += 1
+    }
+    const fragment = texts.Cut(uri, "#")
+    const whole = text.Copy(fragment.Before)
+    const query = texts.Cut(whole, "?")
+    const rest = text.Copy(query.Before)
+    if !text.StartsWith(texts.Lower(rest), "file:") return .None
+    const after = texts.Slice(rest, 5, text.ByteLen(rest))
+    if !text.StartsWith(after, "//") return localOf(after)
+    const authorityAndPath = texts.Slice(after, 2, text.ByteLen(after))
+    var authority = text.Copy(authorityAndPath)
+    var path = ""
+    match text.Find(authorityAndPath, "/") {
+        Some(at): {
+            authority = texts.Slice(authorityAndPath, 0, at)
+            path = texts.Slice(authorityAndPath, at, text.ByteLen(authorityAndPath))
+        }
+        None: {}
+    }
+    const host = match hostOf(authority) {
+        Some(found): found
+        None: {
+            return .None
+        }
+    }
+    if host != "" && host != "localhost" return .None
+    localOf(path)
+}
+
+fn hostOf(authority String) Option<String> {
+    var host = text.Copy(authority)
+    match lastByte(authority, 64) {
+        Some(cut): {
+            if !validUserinfo(texts.Slice(authority, 0, cut)) return .None
+            host = texts.Slice(authority, cut + 1, text.ByteLen(authority))
+        }
+        None: {}
+    }
+    const size = text.ByteLen(host)
+    var index u64 = 0
+    while index < size {
+        if texts.ByteAt(host, index) == 37 {
+            if index + 2 >= size return .None
+            const escape = texts.Slice(host, index, index + 3)
+            if escape != "%25" && texts.ByteAt(host, index + 1) < 56 return .None
+        }
+        index += 1
+    }
+    const unescaped = texts.UnescapeURLPath(host) else {
+        return .None
+    }
+    .Some(unescaped)
+}
+
+fn validUserinfo(value String) bool {
+    const allowed = "-._:~!$&'()*+,;=%@"
+    const size = text.ByteLen(value)
+    var index u64 = 0
+    while index < size {
+        const code = texts.ByteAt(value, index)
+        index += 1
+        if (code >= 97 && code <= 122) || (code >= 65 && code <= 90) continue
+        if code >= 48 && code <= 57 continue
+        if !text.Contains(allowed, texts.Slice(value, index - 1, index)) return false
+    }
+    true
+}
+
+fn localOf(escaped String) Option<String> {
+    if !text.StartsWith(escaped, "/") return .None
+    const path = texts.UnescapeURLPath(escaped) else {
+        return .None
+    }
+    .Some(texts.CleanPath(path))
+}
+
+// Writes a local path as a file address, as Go writes url.URL.
+fn CarryFileURI(path String) String {
+    if path == "" return "file:"
+    "file://" + texts.EscapeURLPath(path)
+}
+
+fn lastByte(value String, code u64) Option<u64> {
+    var index = text.ByteLen(value)
+    while index > 0 {
+        index -= 1
+        if texts.ByteAt(value, index) == code return .Some(index)
+    }
+    .None
+}
+
+fn baseOf(path String) String {
+    match lastByte(path, 47) {
+        Some(cut): {
+            if cut == 0 return "/"
+            texts.Slice(path, 0, cut)
+        }
+        None: "."
+    }
+}
+
+fn lastOf(path String) String {
+    match lastByte(path, 47) {
+        Some(cut): texts.Slice(path, cut + 1, text.ByteLen(path))
+        None: text.Copy(path)
+    }
+}
+
+fn failureOf(operation String, path String, error linux.Error) String {
+    gofiles.PathFailure(operation, path, error)
+}
+
+// A file or folder being sent as a tar archive in parts of 1 MiB, each
+// with the id it was asked under and a flags byte.
+struct carryPack {
+    id u32
+    root linux.Root
+    opened bool
+    base String
+    pending texts.List
+    writer tar.Writer
+    file i32
+    fileName String
+    out own bytes.Bytes
+    ended bool
+    failed bool
+    failure String
+    done bool
+
+    fn absolute(self, name String) String {
+        if self.base == "/" return "/" + name
+        self.base + "/" + name
+    }
+
+    fn fail(&self, reason String) void {
+        self.failed = true
+        self.failure = text.Copy(reason)
+        if self.file >= 0 {
+            linux.CloseDescriptor(self.file)
+            self.file = 0 - 1
+        }
+    }
+
+    fn put(&self, data bytes.Bytes) bool {
+        const longer = Joined(self.out, data) else {
+            self.fail("out of memory")
+            return false
+        }
+        self.out = longer
+        true
+    }
+
+    // Adds the next piece of the archive, or notes why it failed.
+    fn advance(&self) void {
+        if self.file >= 0 {
+            self.readFile()
+            return
+        }
+        const count = self.pending.Len()
+        if count == 0 {
+            const end = self.writer.Close() else error {
+                self.fail(tar.Describe(error))
+                return
+            }
+            if self.put(end) {
+                self.ended = true
+            }
+            return
+        }
+        const name = text.Copy(self.pending.At(count - 1))
+        self.pending = self.pending.WithoutAt(count - 1)
+        self.visit(name)
+    }
+
+    fn visit(&self, name String) void {
+        const path = self.absolute(name)
+        const found = self.root.Status(name) else error {
+            self.fail(failureOf("lstat", path, error))
+            return
+        }
+        if !found.IsRegular() && !found.IsDirectory() return
+        var header = tar.Empty()
+        header.Name = text.Copy(name)
+        header.Mode = i64.From(found.Mode & 69631)
+        header.ModifiedSeconds = found.ModifiedSeconds
+        header.ModifiedNanoseconds = found.ModifiedNanoseconds
+        header.Kind = tar.RegularKind()
+        if found.IsDirectory() {
+            header.Kind = tar.DirectoryKind()
+        }
+        if found.IsRegular() {
+            const size = i64.From(found.Size) else {
+                self.fail("archive/tar: write too long")
+                return
+            }
+            header.Size = size
+        }
+        const head = self.writer.Next(header) else error {
+            self.fail(tar.Describe(error))
+            return
+        }
+        if !self.put(head) return
+        if found.IsDirectory() {
+            self.listInto(name, path)
+            return
+        }
+        const opened = self.root.Open(name, linux.ReadOnlyFlag(), 0) else error {
+            self.fail(failureOf("open", path, error))
+            return
+        }
+        self.file = opened
+        self.fileName = path
+    }
+
+    fn listInto(&self, name String, path String) void {
+        const listed = self.root.List(name) else error {
+            self.fail(failureOf("open", path, error))
+            return
+        }
+        const names = texts.Split(listed, 0)
+        var index = names.Len() - 1
+        while index >= 0 {
+            const child = names.At(index)
+            index -= 1
+            if child == "" continue
+            if name == "." {
+                self.pending.Append(text.Copy(child))
+                continue
+            }
+            self.pending.Append(name + "/" + child)
+        }
+    }
+
+    fn readFile(&self) void {
+        const read = linux.ReadSome(self.file, carryChunk()) else error {
+            self.fail(failureOf("read", self.fileName, error))
+            return
+        }
+        const size = lengthOf(read)
+        if size == 0 {
+            linux.CloseDescriptor(self.file)
+            self.file = 0 - 1
+            return
+        }
+        const owed = u64.From(self.writer.Remaining) else {
+            self.fail("archive/tar: write too long")
+            return
+        }
+        if size > owed {
+            const fitting = read.Slice(0, owed) else {
+                self.fail("out of memory")
+                return
+            }
+            self.writer.Accept(owed) else error {
+                self.fail(tar.Describe(error))
+                return
+            }
+            if self.put(fitting) {
+                self.fail("archive/tar: write too long")
+            }
+            return
+        }
+        self.writer.Accept(size) else error {
+            self.fail(tar.Describe(error))
+            return
+        }
+        // A failed put has already noted why.
+        discard self.put(read)
+    }
+
+    fn message(self, flags u64, data bytes.Bytes) Result<own bytes.Bytes, String> {
+        const made = bytes.NewBuilder(lengthOf(data) + 5) else {
+            return .Err("out of memory")
+        }
+        var out = made
+        putBig32(&out, u64.From(self.id)) else {
+            return .Err("out of memory")
+        }
+        out.WriteByte(flags) else {
+            return .Err("out of memory")
+        }
+        out.Write(data) else {
+            return .Err("out of memory")
+        }
+        const finished = out.Finish() else {
+            return .Err("out of memory")
+        }
+        .Ok(finished)
+    }
+
+    // Returns the next part to send; nothing once the last one went.
+    fn Next(&self) Option<own bytes.Bytes> {
+        if self.done return .None
+        while lengthOf(self.out) < carryChunk() && !self.failed && !self.ended {
+            self.advance()
+        }
+        if lengthOf(self.out) >= carryChunk() {
+            const head = self.out.Slice(0, carryChunk()) else {
+                return .None
+            }
+            const tail = self.out.Slice(carryChunk(), lengthOf(self.out)) else {
+                return .None
+            }
+            self.out = tail
+            const part = self.message(0, head) else {
+                return .None
+            }
+            return .Some(part)
+        }
+        self.done = true
+        self.close()
+        if self.failed {
+            const words = bytes.FromText(self.failure)
+            const failing = self.message(carryLast() | carryFailed(), words) else {
+                return .None
+            }
+            return .Some(failing)
+        }
+        const last = self.message(carryLast(), self.out) else {
+            return .None
+        }
+        .Some(last)
+    }
+
+    fn close(&self) void {
+        if self.file >= 0 {
+            linux.CloseDescriptor(self.file)
+            self.file = 0 - 1
+        }
+        if self.opened {
+            self.root.Close()
+            self.opened = false
+        }
+    }
+}
+
+fn newPack(id u32) carryPack {
+    carryPack {
+        id = id
+        root = linux.Root { Descriptor = 0 - 1 }
+        opened = false
+        base = ""
+        pending = texts.NewList()
+        writer = tar.NewWriter()
+        file = 0 - 1
+        fileName = ""
+        out = bytes.FromText("")
+        ended = false
+        failed = false
+        failure = ""
+        done = false
+    }
+}
+
+// Sends the files it was told it may send, a part at a time, to whoever
+// asks for them.
+struct CarryServer {
+    allowed texts.List
+    sending own collections.Queue<carryPack>
+
+    // Lets the other device ask for these addresses.
+    fn Allow(&self, uris texts.List) void {
+        var index = 0
+        while index < uris.Len() {
+            if !self.allowed.Contains(uris.At(index)) {
+                self.allowed.Append(text.Copy(uris.At(index)))
+            }
+            index += 1
+        }
+    }
+
+    // Takes a request for a file; what it sends back comes from
+    // NextPart.
+    fn Serve(&self, ask bytes.Bytes) void {
+        const size = lengthOf(ask)
+        if size < 4 return
+        const id = u32.From(big32At(ask, 0)) else {
+            return
+        }
+        const named = ask.Slice(4, size) else {
+            return
+        }
+        const uri = texts.Lossy(named)
+        var pack = newPack(id)
+        if !self.allowed.Contains(uri) {
+            pack.fail(carryRefused())
+            self.sending.Enqueue($pack)
+            return
+        }
+        const local = match CarryLocalPath(uri) {
+            Some(found): found
+            None: {
+                pack.fail(carryRefused())
+                self.sending.Enqueue($pack)
+                return
+            }
+        }
+        pack.base = baseOf(local)
+        var first = lastOf(local)
+        if local == "/" {
+            first = "."
+        }
+        match linux.OpenRoot(pack.base) {
+            Ok(root): {
+                pack.root = root
+                pack.opened = true
+                pack.pending.Append($first)
+            }
+            Err(error): {
+                pack.fail(failureOf("lstat", local, error))
+            }
+        }
+        self.sending.Enqueue($pack)
+    }
+
+    // Tells whether a part is waiting to be sent.
+    fn Sending(self) bool {
+        self.sending.Len() > 0
+    }
+
+    // Returns the next part to send, taking the requests in turn.
+    fn NextPart(&self) Option<own bytes.Bytes> {
+        while self.sending.Len() > 0 {
+            const next = self.sending.Dequeue()
+            var pack = match next {
+                Some(found): found
+                None: {
+                    return .None
+                }
+            }
+            const part = pack.Next()
+            if !pack.done {
+                self.sending.Enqueue($pack)
+            }
+            match part {
+                Some(found): {
+                    return .Some(found)
+                }
+                None: {}
+            }
+        }
+        .None
+    }
+
+    // Stops every transfer, as when the connection is gone.
+    fn Drop(&self) void {
+        while self.sending.Len() > 0 {
+            const next = self.sending.Dequeue()
+            match next {
+                Some(pack): {
+                    var closing = pack
+                    closing.close()
+                }
+                None: {}
+            }
+        }
+    }
+}
+
+// Makes a server that may send nothing yet.
+fn NewCarryServer() own CarryServer {
+    own CarryServer {
+        allowed = texts.NewList()
+        sending = collections.NewQueue<carryPack>()
+    }
+}
+
+// Who the files a fetch makes belong to; nobody in particular when not
+// set.
+struct CarryOwner {
+    // Holds the user id.
+    User i64
+    // Holds the group id.
+    Group i64
+    // Tells whether to change the owner at all.
+    Set bool
+
+    fn apply(self, path String) void {
+        if !self.Set return
+        // Go's fetcher does not look at what Lchown returns either.
+        discard linux.ChangeLinkOwner(path, self.User, self.Group)
+    }
+}
+
+// Makes an owner that leaves files to whoever makes them.
+fn NoCarryOwner() CarryOwner {
+    CarryOwner { User = 0 Group = 0 Set = false }
+}
+
+// How a fetch ended: the path of what arrived, or why nothing did.
+struct CarryDone {
+    // Holds the id the file was asked under.
+    Id u32
+    // Holds the path of the file or folder that arrived.
+    Path String
+    // Tells whether it failed.
+    Failed bool
+    // Holds why it failed.
+    Failure String
+}
+
+fn carryDone(id u32, path String) CarryDone {
+    CarryDone { Id = id Path = text.Copy(path) Failed = false Failure = "" }
+}
+
+fn carryFailure(id u32, reason String) CarryDone {
+    CarryDone { Id = id Path = "" Failed = true Failure = text.Copy(reason) }
+}
+
+// A request asked: its id and the message that asks for it.
+struct CarryRequest {
+    // Holds the id.
+    Id u32
+    // Holds the message to send.
+    Message own bytes.Bytes
+}
+
+struct carryWaiting {
+    id u32
+    dir String
+    part String
+    descriptor i32
+    deadline i64
+}
+
+struct descriptorSource implements tar.Source {
+    descriptor i32
+    offset u64
+
+    fn Read(&self, count u64) Result<own bytes.Bytes, String> {
+        const read = linux.ReadAt(self.descriptor, self.offset, count) else error {
+            return .Err(linux.ErrorText(linux.ErrorNumber(error)))
+        }
+        self.offset += lengthOf(read)
+        .Ok(read)
+    }
+}
+
+// Asks the other device for files and unpacks what arrives into a
+// folder of its own.
+struct CarryFetcher {
+    // Holds the folder files arrive in.
+    Dir String
+    // Holds who the files belong to.
+    Owner CarryOwner
+    next u32
+    waiting own collections.Queue<carryWaiting>
+
+    // Starts fetching an address and returns the request to send.
+    fn Start(&self, uri String, now i64) Result<own CarryRequest, String> {
+        makeOwned(self.Dir, self.Owner) else reason {
+            return .Err(reason)
+        }
+        const dir = gofiles.MakeTemporaryDirectory(self.Dir, "item-") else reason {
+            return .Err(reason)
+        }
+        self.Owner.apply(dir)
+        const part = gofiles.CreateTemporary(self.Dir, ".part-") else reason {
+            return .Err(reason)
+        }
+        self.next += 1
+        const id = self.next
+        const asked = CarryAsk(id, uri) else reason {
+            discardPart(part.Descriptor, part.Path)
+            return .Err(reason)
+        }
+        self.waiting.Enqueue(carryWaiting {
+            id = id
+            dir = dir
+            part = text.Copy(part.Path)
+            descriptor = part.Descriptor
+            deadline = now + CarryWait()
+        })
+        .Ok(own CarryRequest { Id = id Message = asked })
+    }
+
+    fn take(&self, id u32) Option<carryWaiting> {
+        var count = self.waiting.Len()
+        var found = Option<carryWaiting>.None
+        while count > 0 {
+            count -= 1
+            const next = self.waiting.Dequeue()
+            match next {
+                Some(entry): {
+                    if entry.id == id {
+                        found = .Some(entry)
+                        continue
+                    }
+                    self.waiting.Enqueue($entry)
+                }
+                None: {}
+            }
+        }
+        found
+    }
+
+    // Gives a fetch up, as when its request could not be sent.
+    fn Abandon(&self, id u32) void {
+        match self.take(id) {
+            Some(entry): discardPart(entry.descriptor, entry.part)
+            None: {}
+        }
+    }
+
+    // Takes a part that arrived and returns how its fetch ended once it
+    // has.
+    fn Deliver(&self, part bytes.Bytes, now i64) Option<CarryDone> {
+        const size = lengthOf(part)
+        if size < 5 return .None
+        const id = u32.From(big32At(part, 0)) else {
+            return .None
+        }
+        const flags = part.At(4) else {
+            return .None
+        }
+        const data = part.Slice(5, size) else {
+            return .None
+        }
+        const waiting = match self.take(id) {
+            Some(found): found
+            None: {
+                return .None
+            }
+        }
+        if (flags & carryFailed()) != 0 {
+            discardPart(waiting.descriptor, waiting.part)
+            return .Some(carryFailure(id, texts.Lossy(data)))
+        }
+        match gofiles.WriteAll(waiting.descriptor, waiting.part, data) {
+            Ok: {}
+            Err(reason): {
+                discardPart(waiting.descriptor, waiting.part)
+                return .Some(carryFailure(id, reason))
+            }
+        }
+        if (flags & carryLast()) == 0 {
+            self.waiting.Enqueue(carryWaiting {
+                id = id
+                dir = text.Copy(waiting.dir)
+                part = text.Copy(waiting.part)
+                descriptor = waiting.descriptor
+                deadline = now + CarryWait()
+            })
+            return .None
+        }
+        const ended = unpacked(waiting, self.Owner)
+        discardPart(waiting.descriptor, waiting.part)
+        .Some(ended)
+    }
+
+    // Ends the fetches that waited too long for their next part.
+    fn Expire(&self, now i64) own collections.Queue<CarryDone> {
+        var out = collections.NewQueue<CarryDone>()
+        var count = self.waiting.Len()
+        while count > 0 {
+            count -= 1
+            const next = self.waiting.Dequeue()
+            match next {
+                Some(entry): {
+                    if entry.deadline <= now {
+                        discardPart(entry.descriptor, entry.part)
+                        out.Enqueue(carryFailure(entry.id, carryStalled()))
+                        continue
+                    }
+                    self.waiting.Enqueue($entry)
+                }
+                None: {}
+            }
+        }
+        out
+    }
+
+    // Returns when the next fetch runs out of time, if any is waiting.
+    fn Deadline(&self) Option<i64> {
+        var soonest = Option<i64>.None
+        var count = self.waiting.Len()
+        while count > 0 {
+            count -= 1
+            const next = self.waiting.Dequeue()
+            match next {
+                Some(entry): {
+                    soonest = earliest(soonest, entry.deadline)
+                    self.waiting.Enqueue($entry)
+                }
+                None: {}
+            }
+        }
+        soonest
+    }
+}
+
+fn earliest(known Option<i64>, other i64) Option<i64> {
+    match known {
+        Some(found): {
+            if found < other return .Some(found)
+            .Some(other)
+        }
+        None: .Some(other)
+    }
+}
+
+// Makes a fetcher that puts what arrives in a folder.
+fn NewCarryFetcher(dir String, owner CarryOwner) own CarryFetcher {
+    own CarryFetcher {
+        Dir = text.Copy(dir)
+        Owner = owner
+        next = 0
+        waiting = collections.NewQueue<carryWaiting>()
+    }
+}
+
+fn discardPart(descriptor i32, path String) void {
+    linux.CloseDescriptor(descriptor)
+    // The part file is scratch; one that is already gone is fine.
+    discard linux.RemovePath(path)
+}
+
+fn makeOwned(dir String, owner CarryOwner) Result<void, String> {
+    match linux.Status(dir) {
+        Ok(found): {
+            return .Ok
+        }
+        Err(error): {}
+    }
+    const parent = baseOf(dir)
+    if parent != dir {
+        makeOwned(parent, owner) else reason {
+            return .Err(reason)
+        }
+    }
+    match linux.MakeDirectory(dir, 448) {
+        Ok: {}
+        Err(error): {
+            if !alreadyThere(error) return .Err(failureOf("mkdir", dir, error))
+        }
+    }
+    owner.apply(dir)
+    .Ok
+}
+
+fn alreadyThere(error linux.Error) bool {
+    match error {
+        Exists: true
+        _: false
+    }
+}
+
+fn unpacked(waiting carryWaiting, owner CarryOwner) CarryDone {
+    const root = linux.OpenRoot(waiting.dir) else error {
+        return carryFailure(waiting.id, failureOf("open", waiting.dir, error))
+    }
+    const top = unpackInto(waiting, root, owner)
+    root.Close()
+    match top {
+        Ok(name): {
+            if name == "" return carryFailure(waiting.id, carryRefused())
+            carryDone(waiting.id, waiting.dir + "/" + name)
+        }
+        Err(reason): carryFailure(waiting.id, reason)
+    }
+}
+
+fn unpackInto(waiting carryWaiting, root linux.Root, owner CarryOwner) Result<String, String> {
+    var source = descriptorSource { descriptor = waiting.descriptor offset = 0 }
+    var reader = tar.NewReader()
+    var top = ""
+    while true {
+        const found = reader.Next(&source) else error {
+            return .Err(tar.Describe(error))
+        }
+        const header = match found {
+            Some(entry): entry
+            None: {
+                return .Ok(top)
+            }
+        }
+        const name = text.Copy(header.Name)
+        if !texts.IsLocalPath(name) return .Err(carryUnsafe())
+        const first = text.Copy(texts.Cut(name, "/").Before)
+        if top == "" {
+            top = text.Copy(first)
+        }
+        if first != top return .Err(carryUnsafe())
+        const target = waiting.dir + "/" + name
+        if header.Kind == tar.DirectoryKind() {
+            root.MakeAll(name, 493) else error {
+                return .Err(failureOf("mkdir", target, error))
+            }
+            owner.apply(target)
+            continue
+        }
+        if header.Kind != tar.RegularKind() && header.Kind != 0 continue
+        const parent = baseOf(name)
+        if parent != "." {
+            root.MakeAll(parent, 493) else error {
+                return .Err(failureOf("mkdir", waiting.dir + "/" + parent, error))
+            }
+        }
+        writeEntry(&reader, &source, root, name, target, header) else reason {
+            return .Err(reason)
+        }
+        owner.apply(target)
+    }
+    .Ok(top)
+}
+
+fn writeEntry(
+    &reader tar.Reader,
+    &source descriptorSource,
+    root linux.Root,
+    name String,
+    target String,
+    header tar.Header
+) Result<void, String> {
+    const flags = linux.WriteOnlyFlag() | linux.CreateFlag() | linux.ExclusiveFlag()
+    const mode = u32.From((header.Mode & 511) | 384) else {
+        return .Err("invalid mode")
+    }
+    const descriptor = root.Open(name, flags, mode) else error {
+        return .Err(failureOf("open", target, error))
+    }
+    while true {
+        const piece = reader.Read(&source, carryChunk()) else error {
+            linux.CloseDescriptor(descriptor)
+            return .Err(tar.Describe(error))
+        }
+        if lengthOf(piece) == 0 break
+        match gofiles.WriteAll(descriptor, target, piece) {
+            Ok: {}
+            Err(reason): {
+                linux.CloseDescriptor(descriptor)
+                return .Err(reason)
+            }
+        }
+    }
+    linux.CloseDescriptor(descriptor)
+    // Go's unpack does not look at what Chtimes returns either.
+    discard root.SetTimes(name, header.ModifiedSeconds, header.ModifiedNanoseconds)
+    .Ok
+}
