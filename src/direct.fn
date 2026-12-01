@@ -1,0 +1,192 @@
+package sinty.cored
+
+import busservice
+import linux
+import sinty.core
+import std.text
+
+fn directPatience() i64 {
+    30000000
+}
+
+fn nowMicroseconds() i64 {
+    const now = i64.From(linux.MonotonicMicroseconds()) else {
+        return 0
+    }
+    now
+}
+
+methods Daemon {
+    fn directOpen(self) bool {
+        self.hasGroup
+    }
+
+    fn startDeadline(&self) u64 {
+        var at u64 = 0
+        var taken = replace self.starting with .None
+        match taken {
+            Some(found): {
+                var start = found
+                at = millisecondsOf(start.Deadline())
+                self.starting = .Some(start)
+            }
+            None: {}
+        }
+        at
+    }
+
+    fn stopDeadline(&self) u64 {
+        var at u64 = 0
+        var taken = replace self.stopping with .None
+        match taken {
+            Some(found): {
+                var stop = found
+                at = millisecondsOf(stop.Deadline())
+                self.stopping = .Some(stop)
+            }
+            None: {}
+        }
+        at
+    }
+
+    // Asks for a Wi-Fi Direct group; the parked pairings are answered
+    // once it is up or failed.
+    fn startDirect(&self) void {
+        if self.startDeadline() != 0 return
+        const begun = self.p2p.Begin(nowMicroseconds(), directPatience()) else reason {
+            self.directDone(.Err(reason))
+            return
+        }
+        // Without the watch the group is noticed at its deadline.
+        discard self.bus.Watch(begun.Descriptor(), directToken())
+        self.starting = .Some(begun)
+    }
+
+    fn directReadable(&self) void {
+        var taken = replace self.starting with .None
+        match taken {
+            Some(found): {
+                var start = found
+                match start.Readable(nowMicroseconds()) {
+                    Some(result): {
+                        self.bus.Forget(start.Descriptor())
+                        start.Close()
+                        self.directDone(result)
+                    }
+                    None: {
+                        self.starting = .Some(start)
+                    }
+                }
+            }
+            None: {}
+        }
+        var stopped = replace self.stopping with .None
+        match stopped {
+            Some(found): {
+                var stop = found
+                match stop.Readable() {
+                    Some(result): {
+                        self.bus.Forget(stop.Descriptor())
+                        stop.Close()
+                        match result {
+                            Ok: {}
+                            Err(reason): note("direct connection not closed: " + reason)
+                        }
+                    }
+                    None: {
+                        self.stopping = .Some(stop)
+                    }
+                }
+            }
+            None: {}
+        }
+    }
+
+    fn directDue(&self) void {
+        var taken = replace self.starting with .None
+        match taken {
+            Some(found): {
+                var start = found
+                match start.Expire(nowMicroseconds()) {
+                    Some(reason): {
+                        self.bus.Forget(start.Descriptor())
+                        start.Close()
+                        self.directDone(.Err(reason))
+                    }
+                    None: {
+                        self.starting = .Some(start)
+                    }
+                }
+            }
+            None: {}
+        }
+    }
+
+    fn directDone(&self, result Result<core.P2PGroup, String>) void {
+        var failed = ""
+        match result {
+            Ok(group): {
+                self.direct = text.Copy(group.SSID)
+                self.group = core.P2PGroup {
+                    Interface = text.Copy(group.Interface)
+                    SSID = text.Copy(group.SSID)
+                    Passphrase = text.Copy(group.Passphrase)
+                    Frequency = text.Copy(group.Frequency)
+                }
+                self.hasGroup = true
+                self.changed("Direct")
+            }
+            Err(reason): {
+                failed = text.Copy(reason)
+            }
+        }
+        while self.parked.Len() > 0 {
+            match self.parked.Dequeue() {
+                Some(call): {
+                    if failed != "" {
+                        self.bus.Answer(call, failure(call, "NoLink", failed))
+                        continue
+                    }
+                    self.openPairing()
+                    self.bus.Answer(call, busservice.ShapedReply(call, textShape(self.route)))
+                }
+                None: {}
+            }
+        }
+    }
+
+    // Closes the direct group once nobody pairs or shows through it.
+    fn stopDirect(&self) void {
+        if self.pairing || self.sessionCount() > 0 return
+        if !self.hasGroup return
+        self.hasGroup = false
+        match self.p2p.End(self.group, nowMicroseconds()) {
+            Ok(stop): {
+                // Without the watch the group ends unobserved.
+                discard self.bus.Watch(stop.Descriptor(), directToken())
+                self.stopping = .Some(stop)
+            }
+            Err(reason): note("direct connection not closed: " + reason)
+        }
+        self.direct = ""
+        self.changed("Direct")
+    }
+
+    fn sessionCount(&self) u64 {
+        var found u64 = 0
+        var count = self.peers.Len()
+        while count > 0 {
+            count -= 1
+            match self.peers.Dequeue() {
+                Some(running): {
+                    if running.session {
+                        found += 1
+                    }
+                    self.peers.Enqueue($running)
+                }
+                None: {}
+            }
+        }
+        found
+    }
+}

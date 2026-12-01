@@ -1,0 +1,282 @@
+package sinty.cored
+
+import busservice
+import dbus
+import linux
+import sinty.core
+import std.text
+import texts
+
+// Lists the methods of the Core interface with the signatures of their
+// arguments.
+fn methodTable() String {
+    "AdmitScreen:ss Backup:h CancelPairing: ConfirmPairing:s DirectNetwork: " +
+        "Restore:hs RevokeScreen:s SetForm:s SetUsbMode:s StartPairing:"
+}
+
+fn failure(call dbus.Message, name String, message String) own dbus.Message {
+    dbus.NewFailure(call, errorName(name), message)
+}
+
+fn textShape(value String) busservice.Shape {
+    var shape = busservice.NewShape("s")
+    shape.Text(value)
+    shape
+}
+
+fn argumentTexts(call dbus.Message) texts.List {
+    var out = texts.NewList()
+    const opened = call.Arguments()
+    var reader = match opened {
+        Some(decoder): decoder
+        None: {
+            return out
+        }
+    }
+    var index u64 = 0
+    while index < text.ByteLen(call.Signature) {
+        const kind = texts.ByteAt(call.Signature, index)
+        index += 1
+        if kind == 115 {
+            out.Append(text.Copy(reader.String()))
+            continue
+        }
+        if kind == 104 {
+            out.Append(texts.FormatUnsigned(u64.From(reader.Uint32()), 10))
+        }
+    }
+    out
+}
+
+methods Daemon {
+    fn route(&self, call dbus.Message) void {
+        const table = self.exports()
+        const resolved = table.Resolve(call)
+        if resolved.Pings() {
+            self.bus.Answer(call, busservice.PeerReply(call, self.bus.ServerID))
+            return
+        }
+        if resolved.Lists() {
+            self.bus.Answer(call, busservice.TextReply(call, table.Children(call.Path)))
+            return
+        }
+        if !resolved.Reaches() {
+            self.bus.Answer(call, resolved.Refusal(call))
+            return
+        }
+        if call.Path != core.CoreObjectPath() {
+            self.bluetoothCall(call, resolved.Interface)
+            return
+        }
+        if resolved.Interface == introspectableInterface() {
+            self.bus.Answer(call, busservice.TextReply(call, description()))
+            return
+        }
+        if resolved.Interface == propertiesInterface() {
+            const values = self.propertyValues()
+            self.bus.Answer(
+                call,
+                busservice.ReadOnlyProperties(call, core.CoreInterface(), values)
+            )
+            return
+        }
+        self.method(call)
+    }
+
+    // Tells whether the caller may change the Core: root, or the person
+    // signed in on its desktop.
+    fn allowed(&self, call dbus.Message) bool {
+        const user = self.bus.ConnectionUser(call.Sender) else {
+            return false
+        }
+        if user == 0 return true
+        match self.desktop.Owner() {
+            Some(owner): owner == user
+            None: false
+        }
+    }
+
+    fn method(&self, call dbus.Message) void {
+        const name = text.Copy(call.Member)
+        var descriptor i32 = 0 - 1
+        if name == "Backup" || name == "Restore" {
+            descriptor = self.bus.TakeDescriptor(call)
+        }
+        if !self.allowed(call) {
+            if descriptor >= 0 {
+                linux.CloseDescriptor(descriptor)
+            }
+            self.bus.Answer(call, failure(call, "NotAllowed", core.NotAllowed()))
+            return
+        }
+        const given = argumentTexts(call)
+        if name == "Backup" {
+            self.bus.Answer(call, self.backup(call, descriptor))
+            return
+        }
+        if name == "Restore" {
+            self.bus.Answer(call, self.restore(call, descriptor, given.At(1)))
+            return
+        }
+        if name == "StartPairing" {
+            self.startPairing(call)
+            return
+        }
+        self.bus.Answer(call, self.simple(call, name, given))
+    }
+
+    fn simple(&self, call dbus.Message, name String, given texts.List) own dbus.Message {
+        if name == "ConfirmPairing" return self.confirmPairing(call, given.At(0))
+        if name == "CancelPairing" {
+            self.closePairing()
+            return dbus.NewReturn(call)
+        }
+        if name == "AdmitScreen" return self.admitScreen(call, given.At(0), given.At(1))
+        if name == "RevokeScreen" return self.revokeScreen(call, given.At(0))
+        if name == "SetUsbMode" return self.setUsbMode(call, given.At(0))
+        if name == "SetForm" return self.setForm(call, given.At(0))
+        self.directNetwork(call)
+    }
+
+    fn currentRoute(&self) String {
+        var cable = false
+        if self.hasUsb {
+            cable = self.gadget.State() == "configured"
+        }
+        const state = core.LinkState {
+            Cable = cable
+            LAN = onLAN()
+            Direct = self.p2p.Supported()
+        }
+        core.RouteName(core.ChooseRoute(state))
+    }
+
+    fn startPairing(&self, call dbus.Message) void {
+        self.route = self.currentRoute()
+        self.changed("Route")
+        if self.route == "direct" && !self.directOpen() {
+            match call.Copy() {
+                Some(kept): self.parked.Enqueue($kept)
+                None: self.bus.Answer(call, busservice.Failed(call, "out of memory"))
+            }
+            self.startDirect()
+            return
+        }
+        self.openPairing()
+        self.bus.Answer(call, busservice.ShapedReply(call, textShape(self.route)))
+    }
+
+    fn openPairing(&self) void {
+        self.pairUntil = nowMilliseconds() + pairWindow()
+        if self.pairing return
+        self.pairing = true
+        self.changed("Pairing")
+    }
+
+    fn confirmPairing(&self, call dbus.Message, code String) own dbus.Message {
+        var told = false
+        var count = self.peers.Len()
+        while count > 0 {
+            count -= 1
+            match self.peers.Dequeue() {
+                Some(found): {
+                    var running = found
+                    if !running.session && !told {
+                        running.tell("code " + core.HexOf(code))
+                        told = true
+                    }
+                    self.peers.Enqueue($running)
+                }
+                None: {}
+            }
+        }
+        if !told return failure(call, "NotPairing", "no screen is waiting for a code")
+        dbus.NewReturn(call)
+    }
+
+    fn admitScreen(&self, call dbus.Message, id String, name String) own dbus.Message {
+        if !core.ValidScreenID(id) || !core.ValidScreenName(name) {
+            return failure(call, "Failed", "not a screen id and name")
+        }
+        match trustScreen(&self.bus, id, name) {
+            Ok: {}
+            Err(reason): {
+                return failure(call, "Failed", reason)
+            }
+        }
+        self.refreshScreens()
+        dbus.NewReturn(call)
+    }
+
+    fn revokeScreen(&self, call dbus.Message, id String) own dbus.Message {
+        match revokeScreen(&self.bus, id) {
+            Ok: {}
+            Err(reason): {
+                return failure(call, "Failed", reason)
+            }
+        }
+        self.DropScreen(id)
+        dbus.NewReturn(call)
+    }
+
+    fn setUsbMode(&self, call dbus.Message, mode String) own dbus.Message {
+        if !self.hasUsb {
+            return failure(
+                call,
+                "NotSupported",
+                "this Core has no USB-C port that can act as a device"
+            )
+        }
+        if !core.KnownUsbMode(mode) return failure(call, "Failed", "unknown USB mode " + mode)
+        match self.applyUsb(mode) {
+            Ok: {}
+            Err(reason): {
+                return failure(call, "Failed", reason)
+            }
+        }
+        self.usbMode = text.Copy(mode)
+        self.changed("UsbMode")
+        dbus.NewReturn(call)
+    }
+
+    fn applyUsb(&self, mode String) Result<void, String> {
+        var config = core.GadgetConfig {
+            Serial = self.identityText()
+            Product = "Sinty Core"
+            Network = mode == "network"
+            Disk = ""
+        }
+        if mode == "disk" {
+            const disk = core.PathIn(self.config.state, "core-disk.img")
+            if core.InUse(disk, "/proc/self/mountinfo") {
+                return .Err("the Core disk is handle on this computer")
+            }
+            core.CreateDisk(disk, self.config.diskSize) else reason {
+                return .Err(reason)
+            }
+            config.Disk = disk
+        }
+        self.gadget.Apply(config)
+    }
+
+    fn setForm(&self, call dbus.Message, form String) own dbus.Message {
+        match setTerminal(&self.bus, form) {
+            Ok: {}
+            Err(reason): {
+                return failure(call, "Failed", reason)
+            }
+        }
+        self.form = powerForm(&self.bus)
+        self.changed("Form")
+        dbus.NewReturn(call)
+    }
+
+    fn directNetwork(&self, call dbus.Message) own dbus.Message {
+        if !self.hasGroup return failure(call, "NoLink", "no direct connection is open")
+        var shape = busservice.NewShape("ss")
+        shape.Text(self.group.SSID)
+        shape.Text(self.group.Passphrase)
+        busservice.ShapedReply(call, shape)
+    }
+
+}

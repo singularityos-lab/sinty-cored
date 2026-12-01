@@ -139,7 +139,7 @@ fn headOf(message bytes.Bytes, split bool) own bytes.Bytes {
     head
 }
 
-test "frames match the Go encoder and decode both ways" {
+test "frames match the recorded encoder output and decode both ways" {
     const steps = tileSteps()
     const lines = goMessages()
     var made = ""

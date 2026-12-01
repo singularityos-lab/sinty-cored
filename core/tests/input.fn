@@ -26,7 +26,7 @@ fn goInput() String {
         "050000000000000380000000ffff0007"
 }
 
-test "events pack as the Go service packs them and read back the same" {
+test "events pack into the recorded bytes and read back the same" {
     const packed = EncodeInput(sampleEvents()) else reason {
         panic(reason)
     }

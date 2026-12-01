@@ -1,0 +1,182 @@
+package sinty.core
+
+import gofiles
+import linux
+import std.fs
+import std.text
+import texts
+import users
+
+// Where the desktop of the person signed in is found: their own
+// compositor under their runtime directory, or the compositor shared by
+// the desktop session.
+struct DesktopPlace {
+    // Holds the directory with the runtime directory of each user.
+    RunDir String
+    // Holds the directory of the compositor shared by the session, or
+    // nothing.
+    SharedDir String
+    // Lists the users whose desktop is never shown.
+    Skip texts.List
+    // Holds the first id of a person, below it are system users.
+    MinUID u32
+
+    // Returns the socket of the desktop and whose it is.
+    fn Socket(self) Option<DesktopSocket> {
+        match self.userSocket() {
+            Some(found): {
+                return .Some(found)
+            }
+            None: {}
+        }
+        self.sharedSocket()
+    }
+
+    // Returns who is signed in on the desktop.
+    fn Owner(self) Option<u32> {
+        match self.Socket() {
+            Some(found): .Some(found.Owner)
+            None: .None
+        }
+    }
+
+    fn userSocket(self) Option<DesktopSocket> {
+        var best = ""
+        var bestOwner u32 = 0
+        var bestTime i64 = 0
+        const dirs = gofiles.SortedNames(self.RunDir)
+        var outer = 0
+        while outer < dirs.Len() {
+            const dir = pathIn(self.RunDir, dirs.At(outer))
+            outer += 1
+            const names = gofiles.SortedNames(dir)
+            var index = 0
+            while index < names.Len() {
+                const name = names.At(index)
+                index += 1
+                if !isWaylandName(name) continue
+                const path = pathIn(dir, name)
+                if !isSocket(path) continue
+                const owner = ownerOf(path) else {
+                    continue
+                }
+                if owner < self.MinUID || self.skipped(owner) continue
+                const time = linux.ModifiedTime(path) else {
+                    continue
+                }
+                if best == "" || time > bestTime {
+                    best = text.Copy(path)
+                    bestOwner = owner
+                    bestTime = time
+                }
+            }
+        }
+        if best == "" return .None
+        .Some(DesktopSocket { Path = best Owner = bestOwner })
+    }
+
+    fn sharedSocket(self) Option<DesktopSocket> {
+        if self.SharedDir == "" return .None
+        const owner = match self.sessionUser() {
+            Some(found): found
+            None: {
+                return .None
+            }
+        }
+        const names = gofiles.SortedNames(self.SharedDir)
+        var index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            index += 1
+            if !isWaylandName(name) continue
+            const path = pathIn(self.SharedDir, name)
+            if isSocket(path) return .Some(DesktopSocket { Path = text.Copy(path) Owner = owner })
+        }
+        .None
+    }
+
+    fn sessionUser(self) Option<u32> {
+        var found = false
+        var bestOwner u32 = 0
+        var bestTime i64 = 0
+        const dirs = gofiles.SortedNames(self.RunDir)
+        var index = 0
+        while index < dirs.Len() {
+            const dir = pathIn(self.RunDir, dirs.At(index))
+            index += 1
+            const pidFile = pathIn(dir, "singularity-desktop-session.pid")
+            if !exists(pidFile) continue
+            const owner = ownerOf(dir) else {
+                continue
+            }
+            if owner < self.MinUID || self.skipped(owner) || !sessionAlive(pidFile, owner) continue
+            const time = linux.ModifiedTime(pidFile) else {
+                continue
+            }
+            if !found || time > bestTime {
+                found = true
+                bestOwner = owner
+                bestTime = time
+            }
+        }
+        if !found return .None
+        .Some(bestOwner)
+    }
+
+    fn skipped(self, owner u32) bool {
+        const found = users.LookupId(texts.FormatUnsigned(u64.From(owner), 10)) else {
+            return false
+        }
+        self.Skip.Contains(found.Username)
+    }
+}
+
+// The socket of a desktop and the person it belongs to.
+struct DesktopSocket {
+    // Holds the path of the socket.
+    Path String
+    // Holds the user signed in on it.
+    Owner u32
+}
+
+// Returns where desktops are found on a Sinty OS.
+fn SystemDesktopPlace() DesktopPlace {
+    var skip = texts.NewList()
+    skip.Append("greeter")
+    DesktopPlace { RunDir = "/run/user" SharedDir = "/run/singularity" Skip = skip MinUID = 1000 }
+}
+
+fn isWaylandName(name String) bool {
+    if !text.StartsWith(name, "wayland-") || text.ByteLen(name) < 9 return false
+    const digit = texts.ByteAt(name, 8)
+    if digit < 48 || digit > 57 return false
+    !text.EndsWith(name, ".lock")
+}
+
+fn isSocket(path String) bool {
+    const status = linux.Status(path) else {
+        return false
+    }
+    (status.Mode & 61440) == 49152
+}
+
+fn ownerOf(path String) Result<u32, linux.Error> {
+    const found = linux.Owner(path) else error {
+        return .Err(error)
+    }
+    .Ok(found.User)
+}
+
+fn sessionAlive(pidFile String, owner u32) bool {
+    const read = fs.ReadTextSync(pidFile, 1048576) else {
+        return false
+    }
+    const pid = users.Atoi(texts.TrimSpace(read)) else {
+        return false
+    }
+    if pid <= 0 return false
+    const process = ownerOf("/proc/" + texts.FormatUnsigned(u64From(pid), 10)) else {
+        return false
+    }
+    process == owner
+}

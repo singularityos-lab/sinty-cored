@@ -1,0 +1,110 @@
+package sinty.cored
+
+import busservice
+import dbus
+import std.bytes
+import std.text
+import texts
+
+methods Daemon {
+    // Announces a headless Core to phones over Bluetooth.
+    fn startBluetooth(&self) void {
+        if !self.config.ble || self.form != "headless" return
+        self.bluetooth = true
+        self.sendBluetooth(self.peripheral.Begin())
+    }
+
+    fn sendBluetooth(&self, $call own dbus.Message) void {
+        match self.bus.Send($call) {
+            Ok(serial): {
+                self.bluetoothSerial = serial
+            }
+            Err(error): {
+                self.bluetoothSerial = 0
+                note("Bluetooth not announced: " + busservice.Describe(error))
+            }
+        }
+    }
+
+    // Takes a reply BlueZ gave while the Core is being announced.
+    fn bluetoothReply(&self, reply dbus.Message) void {
+        if !self.bluetooth || self.bluetoothSerial == 0 return
+        if reply.ReplySerial != self.bluetoothSerial || !self.peripheral.Waiting() return
+        self.bluetoothSerial = 0
+        var step = self.peripheral.Answered(reply)
+        if step.Failure != "" {
+            note("Bluetooth not announced: " + step.Failure)
+        }
+        var next = replace step.Next with .None
+        match next {
+            Some(call): {
+                if step.Failure == "" {
+                    self.bluetoothExported = true
+                }
+                var sent = call
+                if step.Failure != "" {
+                    // The undoing call needs no reply.
+                    discard self.bus.Send($sent)
+                    return
+                }
+                self.sendBluetooth($sent)
+            }
+            None: {}
+        }
+    }
+
+    // Answers a call a phone or BlueZ made to the peripheral's objects.
+    fn bluetoothCall(&self, call dbus.Message, interface String) void {
+        var answer = self.peripheral.Answer(call, interface)
+        var reply = replace answer.Reply with dbus.NewReturn(call)
+        self.bus.Answer(call, $reply)
+        var write = replace answer.Write with .None
+        match write {
+            Some(found): {
+                var made = found
+                self.phoneCommand(made.Device, texts.Lossy(made.Value))
+            }
+            None: {}
+        }
+    }
+
+    // A phone wrote a command to the Core.
+    fn phoneCommand(&self, device String, command String) void {
+        self.phone = text.Copy(device)
+        self.changed("Phone")
+        var shape = busservice.NewShape("ss")
+        shape.Text(device)
+        shape.Text(command)
+        self.announce("PhoneCommand", shape)
+    }
+
+    fn bluetoothPresence(&self, value bytes.Bytes) void {
+        if !self.bluetooth return
+        var changed = self.peripheral.SetPresence(value)
+        var taken = replace changed with .None
+        match taken {
+            Some(signal): {
+                var sent = signal
+                self.bus.Announce($sent)
+            }
+            None: {}
+        }
+    }
+
+    // Takes the Core off BlueZ before the daemon ends.
+    fn stopBluetooth(&self) void {
+        if !self.bluetooth return
+        var calls = self.peripheral.Stop()
+        while calls.Len() > 0 {
+            match calls.Dequeue() {
+                Some(found): {
+                    var call = found
+                    // The Core ends either way; BlueZ drops what a gone
+                    // name registered.
+                    discard self.bus.Call($call)
+                }
+                None: {}
+            }
+        }
+    }
+}

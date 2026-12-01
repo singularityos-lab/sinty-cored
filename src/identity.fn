@@ -1,0 +1,161 @@
+package sinty.cored
+
+import busservice
+import dbus
+import linux
+import sinty.core
+import std.bytes
+import std.text
+import texts
+
+fn readUpTo(descriptor i32, limit u64) Result<own bytes.Bytes, String> {
+    const sized = bytes.NewBuilder(limit) else {
+        return .Err("out of memory")
+    }
+    var gathered = sized
+    var total u64 = 0
+    while total < limit {
+        const chunk = linux.ReadSome(descriptor, 65536) else error {
+            return .Err("read backup: " + linux.Describe(error))
+        }
+        const size = byteCount(chunk)
+        if size == 0 break
+        total += size
+        match gathered.Write(chunk) {
+            Ok: {}
+            Err(error): {
+                break
+            }
+        }
+    }
+    const data = gathered.Finish() else {
+        return .Err("out of memory")
+    }
+    .Ok(data)
+}
+
+methods Daemon {
+    // Writes a backup of the identity and the trusted screens into the
+    // descriptor and returns the recovery code that opens it.
+    fn backup(&self, call dbus.Message, descriptor i32) own dbus.Message {
+        const screens = trustedScreens(&self.bus) else reason {
+            linux.CloseDescriptor(descriptor)
+            return failure(call, "Failed", reason)
+        }
+        var ids = texts.NewList()
+        var names = texts.NewList()
+        var listed = screens.Listed()
+        while listed.Len() > 0 {
+            match listed.Dequeue() {
+                Some(screen): {
+                    ids.Append(text.Copy(screen.ID))
+                    names.Append(text.Copy(screen.Name))
+                }
+                None: {}
+            }
+        }
+        const contents = core.Contents {
+            Seed = core.CopiedBytes(self.identity.Seed)
+            Name = text.Copy(self.config.name)
+            ScreenIDs = ids
+            ScreenNames = names
+            ScreensNull = false
+            Created = core.NowUTC()
+        }
+        const backed = core.Backup(contents) else reason {
+            linux.CloseDescriptor(descriptor)
+            return failure(call, "Failed", reason)
+        }
+        const written = linux.WriteAll(descriptor, backed.Data)
+        linux.CloseDescriptor(descriptor)
+        match written {
+            Ok: {}
+            Err(error): {
+                return failure(call, "Failed", "write backup: " + linux.Describe(error))
+            }
+        }
+        busservice.ShapedReply(call, textShape(backed.Code))
+    }
+
+    // Takes the identity and the screens of a backup.
+    fn restore(&self, call dbus.Message, descriptor i32, code String) own dbus.Message {
+        const data = readUpTo(descriptor, 1048576)
+        linux.CloseDescriptor(descriptor)
+        const given = data else reason {
+            return failure(call, "Failed", reason)
+        }
+        const contents = core.Restore(given, code) else error {
+            return failure(call, restoreErrorName(error), core.DescribeVault(error))
+        }
+        match self.adopt(contents) {
+            Ok: dbus.NewReturn(call)
+            Err(reason): failure(call, "Failed", reason)
+        }
+    }
+
+    fn adopt(&self, contents core.Contents) Result<void, String> {
+        const sealed = self.store.Adopt(contents.Seed) else error {
+            return .Err(core.DescribeVault(error))
+        }
+        var kept = core.IdentityFile()
+        if sealed {
+            kept = core.IdentityTPM()
+        }
+        const grown = contents.Identity() else reason {
+            return .Err(reason)
+        }
+        self.identity = grown
+        self.kept = kept
+        var count = self.peers.Len()
+        while count > 0 {
+            count -= 1
+            match self.peers.Dequeue() {
+                Some(found): {
+                    var running = found
+                    if running.session {
+                        running.tell("stop")
+                    }
+                    self.peers.Enqueue($running)
+                }
+                None: {}
+            }
+        }
+        var known = core.NoCoreScreens()
+        match trustedScreens(&self.bus) {
+            Ok(found): {
+                known = found
+            }
+            Err(reason): {}
+        }
+        var index = 0
+        while index < contents.ScreenIDs.Len() {
+            const id = contents.ScreenIDs.At(index)
+            const name = contents.ScreenNames.At(index)
+            index += 1
+            match known.NameOf(id) {
+                Some(found): {
+                    continue
+                }
+                None: {}
+            }
+            match trustScreen(&self.bus, id, name) {
+                Ok: {}
+                Err(reason): note("screen " + name + " not restored: " + reason)
+            }
+        }
+        self.changed("ID")
+        self.changed("PublicKey")
+        self.changed("Identity")
+        self.refreshScreens()
+        .Ok
+    }
+}
+
+fn restoreErrorName(error core.VaultError) String {
+    match error {
+        SealBroken(detail): "Failed"
+        NotBackup: "NotABackup"
+        WrongCode: "WrongCode"
+        Failed(reason): "Failed"
+    }
+}

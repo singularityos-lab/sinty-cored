@@ -73,7 +73,7 @@ fn BleAdvert() String {
 }
 
 // Adds the objects of the peripheral to the exports of the connection,
-// with the methods godbus finds on the Go objects.
+// with the methods each object answers.
 fn AddBleExports(&table busservice.Exports) void {
     const properties = "Get:ss GetAll:s Set:ssv"
     table.Add(BleRoot(), objectManager(), "GetManagedObjects:")

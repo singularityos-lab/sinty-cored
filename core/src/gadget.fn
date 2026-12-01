@@ -56,8 +56,7 @@ fn writeValue(path String, value String) Result<void, String> {
 fn removeQuietly(path String) void {
     match linux.RemovePath(path) {
         Ok: {}
-        // A path already gone or still in use is left as Go's
-        // os.Remove leaves it.
+        // A path already gone or still in use is left as it is.
         Err(error): {}
     }
 }

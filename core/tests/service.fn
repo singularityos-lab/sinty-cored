@@ -1,0 +1,30 @@
+package sinty.core
+
+import std.bytes
+
+test "a discovery answer is read with its name, id and port" {
+    const found = match ParseDiscovery(DiscoveryReply("Desk", "abc", 7412)) {
+        Some(value): value
+        None: {
+            panic("the answer of a Core was not read")
+        }
+    }
+    expect(found.Name == "Desk")
+    expect(found.ID == "abc")
+    expect(found.Port == 7412)
+}
+
+test "a discovery answer without a port is no Core" {
+    expect(!parses(bytes.FromText("{\"Name\":\"Desk\",\"ID\":\"abc\"}")))
+    expect(!parses(bytes.FromText("{\"Port\":-1}")))
+    expect(!parses(bytes.FromText("{\"Port\":\"7412\"}")))
+    expect(!parses(bytes.FromText("not json")))
+    expect(parses(bytes.FromText("{\"port\":7412,\"Other\":1}")))
+}
+
+fn parses(data bytes.Bytes) bool {
+    match ParseDiscovery(data) {
+        Some(found): true
+        None: false
+    }
+}

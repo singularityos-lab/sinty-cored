@@ -160,7 +160,7 @@ fn localPath(uri String) String {
     }
 }
 
-test "file addresses read and write as Go's net/url does" {
+test "file addresses read and write as RFC 3986 escapes them" {
     expect(localPath("file:///home/me/a%20b.txt") == "/home/me/a b.txt")
     expect(localPath("file://localhost/home/me/c.txt") == "/home/me/c.txt")
     expect(localPath("file://me@localhost/x") == "/x")
@@ -220,7 +220,7 @@ fn servedHex(uri String, allow bool) String {
     out
 }
 
-test "parts match the Go service byte for byte when its tree is given" {
+test "parts match a recorded tree byte for byte when one is given" {
     const tree = match env.Get("CARRY_TREE") {
         Ok(found): match found {
             Some(value): value

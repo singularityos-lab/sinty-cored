@@ -272,7 +272,7 @@ test "a screen pairs, shows frames intact and sends input to the Core" {
     expect(display.lines.At(display.lines.Len() - 3) == "This screen was removed from")
 }
 
-test "the paired Core is kept as Go's encoding/json writes it" {
+test "the paired Core is kept in the recorded JSON layout" {
     var term = NewTerminal("TV", "us", scratchDir("terminal-json"))
     const public = texts.FromHex(
         "00070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9"

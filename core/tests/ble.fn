@@ -83,7 +83,7 @@ fn bytesReply(reply dbus.Message) String {
     }
 }
 
-test "bluez reaches the objects through godbus's method tables" {
+test "bluez reaches the objects through their method tables" {
     var table = busservice.NoExports()
     AddBleExports(&table)
     const managed = bleCall(BleRoot(), "", "GetManagedObjects")

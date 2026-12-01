@@ -1,0 +1,285 @@
+package sinty.core
+
+import gojson
+import std.bytes
+import std.collections
+import std.text
+import texts
+
+// Names the Core service on the system bus.
+fn CoreBusName() String {
+    "dev.sinty.Core1"
+}
+
+// Names the object the Core service is exported at.
+fn CoreObjectPath() String {
+    "/dev/sinty/Core1"
+}
+
+// Names the interface of the Core service.
+fn CoreInterface() String {
+    "dev.sinty.Core1"
+}
+
+// Returns the TCP port screens reach the Core on.
+fn ScreenPort() u64 {
+    7412
+}
+
+// Returns the UDP port screens look for Cores on.
+fn DiscoveryPort() u64 {
+    7413
+}
+
+// Returns what a screen sends to find the Cores near it.
+fn DiscoveryProbe() String {
+    "sinty-core?"
+}
+
+// Tells the identity is sealed by the TPM.
+fn IdentityTPM() String {
+    "tpm"
+}
+
+// Tells the identity is kept in a file.
+fn IdentityFile() String {
+    "file"
+}
+
+// Tells the identity was lost and replaced by a new one.
+fn IdentityReplaced() String {
+    "replaced"
+}
+
+// Names the kind of device screens are trusted as by the Key service.
+fn KindScreen() String {
+    "screen"
+}
+
+// Says a pairing was given up before the code came.
+fn PairingCancelled() String {
+    "pairing was cancelled"
+}
+
+// Says nobody is signed in to show.
+fn NoDesktop() String {
+    "nobody is signed in on the Core"
+}
+
+// Says the caller may not change the Core.
+fn NotAllowed() String {
+    "only the person signed in on the Core can change this"
+}
+
+// Tells what a connection to the screen port asks for, from its fifth
+// byte: 1 a pairing, 2 a session, 0 nothing the Core answers.
+fn ConnectionKind(fifth u64) u64 {
+    if fifth == 1 return 1
+    if fifth == 10 return 2
+    0
+}
+
+// Names a side of a screen as approaches are told on the bus.
+fn SideName(side u32) String {
+    if side == 0 return "left"
+    if side == 1 return "right"
+    if side == 2 return "top"
+    if side == 3 return "bottom"
+    ""
+}
+
+// Tells whether a screen id is 32 lower case hexadecimal digits.
+fn ValidScreenID(id String) bool {
+    if text.ByteLen(id) != 32 return false
+    var index u64 = 0
+    while index < 32 {
+        const code = texts.ByteAt(id, index)
+        const digit = code >= 48 && code <= 57
+        const letter = code >= 97 && code <= 102
+        if !digit && !letter return false
+        index += 1
+    }
+    true
+}
+
+// Tells whether a name can be given to a screen admitted by hand.
+fn ValidScreenName(name String) bool {
+    const size = text.ByteLen(name)
+    size > 0 && size <= 64
+}
+
+// Tells whether the USB port can be put in a mode.
+fn KnownUsbMode(mode String) bool {
+    mode == "off" || mode == "network" || mode == "disk"
+}
+
+// A screen the Core trusts, and whether it shows the desktop now.
+struct CoreScreen {
+    // Holds the id.
+    ID String
+    // Holds the name.
+    Name String
+    // Tells whether it is connected.
+    Connected bool
+}
+
+// The screens a Core trusts, ordered by name and then by id.
+struct CoreScreens {
+    ids texts.List
+    names texts.List
+    shown texts.List
+
+    // Remembers a trusted screen.
+    fn Trust(&self, id String, name String) void {
+        self.ids.Append(text.Copy(id))
+        self.names.Append(text.Copy(name))
+    }
+
+    // Marks a screen as connected.
+    fn Show(&self, id String) void {
+        self.shown.Append(text.Copy(id))
+    }
+
+    // Tells whether a screen is trusted, and its name.
+    fn NameOf(self, id String) Option<String> {
+        var index = 0
+        while index < self.ids.Len() {
+            if self.ids.At(index) == id return .Some(text.Copy(self.names.At(index)))
+            index += 1
+        }
+        .None
+    }
+
+    // Returns the screens, ordered.
+    fn Listed(self) own collections.Queue<CoreScreen> {
+        var keys = texts.NewList()
+        var index = 0
+        while index < self.ids.Len() {
+            keys.Append(self.names.At(index) + "\0" + self.ids.At(index))
+            index += 1
+        }
+        const sorted = keys.Sorted()
+        var out = collections.NewQueue<CoreScreen>()
+        index = 0
+        while index < sorted.Len() {
+            const parts = texts.Split(sorted.At(index), 0)
+            const name = parts.At(0)
+            const id = parts.At(parts.Len() - 1)
+            out.Enqueue(CoreScreen {
+                ID = text.Copy(id)
+                Name = text.Copy(name)
+                Connected = self.shown.Contains(id)
+            })
+            index += 1
+        }
+        out
+    }
+}
+
+// Starts an empty list of screens.
+fn NoCoreScreens() own CoreScreens {
+    own CoreScreens { ids = texts.NewList() names = texts.NewList() shown = texts.NewList() }
+}
+
+fn jsonOf(&writer gojson.Writer) own bytes.Bytes {
+    const written = writer.Compact() else {
+        return bytes.FromText("")
+    }
+    bytes.FromText(written)
+}
+
+// Returns what the Core tells phones about itself: who it is and how
+// many screens show it.
+fn PresenceMessage(id String, name String, showing u64) own bytes.Bytes {
+    var writer = gojson.NewWriter()
+    writer.Open()
+    writer.Key("ID")
+    writer.Text(id)
+    writer.Key("Name")
+    writer.Text(name)
+    writer.Key("Showing")
+    writer.Uint(showing)
+    writer.Close()
+    jsonOf(&writer)
+}
+
+// Returns the answer to a screen looking for Cores.
+fn DiscoveryReply(name String, id String, port u64) own bytes.Bytes {
+    var writer = gojson.NewWriter()
+    writer.Open()
+    writer.Key("Name")
+    writer.Text(name)
+    writer.Key("ID")
+    writer.Text(id)
+    writer.Key("Port")
+    writer.Uint(port)
+    writer.Close()
+    jsonOf(&writer)
+}
+
+// A Core that answered a screen looking for Cores.
+struct FoundCore {
+    // Holds the name the Core goes by.
+    Name String
+    // Holds the id of the Core's key.
+    ID String
+    // Holds the port the Core takes screens on.
+    Port u64
+}
+
+// Reads the answer of a Core; an answer that does not decode, or names
+// no port, is no Core.
+fn ParseDiscovery(data bytes.Bytes) Option<FoundCore> {
+    const made = gojson.NewDecoder(data) else {
+        return .None
+    }
+    var decoder = made
+    var found = FoundCore { Name = "" ID = "" Port = 0 }
+    var port i64 = 0
+    const opened = decoder.Object(decoder.Root(), gojson.Top("main.found"))
+    match opened {
+        Some(members): {
+            var walking = members
+            while walking.Next(decoder) {
+                if gojson.Named(walking.Key, "Name") {
+                    match decoder.Text(walking.Value, gojson.Field("found", "Name", "string")) {
+                        Some(value): {
+                            found.Name = value
+                        }
+                        None: {}
+                    }
+                    continue
+                }
+                if gojson.Named(walking.Key, "ID") {
+                    match decoder.Text(walking.Value, gojson.Field("found", "ID", "string")) {
+                        Some(value): {
+                            found.ID = value
+                        }
+                        None: {}
+                    }
+                    continue
+                }
+                if !gojson.Named(walking.Key, "Port") continue
+                match decoder.Int(walking.Value, gojson.Field("found", "Port", "int"), 64) {
+                    Some(value): {
+                        port = value
+                    }
+                    None: {}
+                }
+            }
+        }
+        None: {}
+    }
+    match decoder.Finish() {
+        Ok: {}
+        Err(reason): {
+            return .None
+        }
+    }
+    if port <= 0 return .None
+    found.Port = match u64.From(port) {
+        Ok(value): value
+        Err(error): 0
+    }
+    .Some(found)
+}

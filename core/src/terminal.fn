@@ -431,7 +431,7 @@ struct SessionEvent {
     Carried bool
 }
 
-// Reads a message while waiting, as Go's Session.Wait does: a notice
+// Reads a message while waiting: a notice
 // ends, a size is passed on, carried kinds go through, the rest is
 // ignored.
 fn WaitEvent(kind u64, data bytes.Bytes) SessionEvent {
@@ -455,8 +455,8 @@ fn WaitEvent(kind u64, data bytes.Bytes) SessionEvent {
     out
 }
 
-// Reads a message while waiting for the size, as Go's Session.Size
-// does: a damaged size fails, a notice ends, the rest is skipped.
+// Reads a message while waiting for the size: a damaged size fails, a
+// notice ends, the rest is skipped.
 fn SizeEvent(kind u64, data bytes.Bytes) Result<SessionEvent, String> {
     var out = SessionEvent { Sized = false Width = 0 Height = 0 Ended = false Carried = false }
     if kind == StreamNotice() {

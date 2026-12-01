@@ -33,7 +33,7 @@ fn wanted(wants ClipWants) String {
     out
 }
 
-test "things pack as the Go service packs them and read back the same" {
+test "things pack into the recorded bytes and read back the same" {
     var items = sampleClip()
     const packed = EncodeClip(&items) else reason {
         panic(reason)

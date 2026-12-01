@@ -1,0 +1,85 @@
+package sinty.cored
+
+// Describes the Core object for introspection.
+fn description() String {
+    "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introsp" +
+        "ection 1.0//EN\"\n\t \"http://www.freedesktop.org/standards/dbus" +
+        "/1.0/introspect.dtd\"><node name=\"/dev/sinty/Core1\"><interface" +
+        " name=\"org.freedesktop.DBus.Introspectable\"><method name=\"Int" +
+        "rospect\"><arg name=\"out\" type=\"s\" direction=\"out\"></arg><" +
+        "/method></interface><interface name=\"org.freedesktop.DBus.Prope" +
+        "rties\"><method name=\"Get\"><arg name=\"interface\" type=\"s\" " +
+        "direction=\"in\"></arg><arg name=\"property\" type=\"s\" directi" +
+        "on=\"in\"></arg><arg name=\"value\" type=\"v\" direction=\"out\"" +
+        "></arg></method><method name=\"GetAll\"><arg name=\"interface\" " +
+        "type=\"s\" direction=\"in\"></arg><arg name=\"props\" type=\"a{s" +
+        "v}\" direction=\"out\"></arg></method><method name=\"Set\"><arg " +
+        "name=\"interface\" type=\"s\" direction=\"in\"></arg><arg name=" +
+        "\"property\" type=\"s\" direction=\"in\"></arg><arg name=\"value" +
+        "\" type=\"v\" direction=\"in\"></arg></method><signal name=\"Pro" +
+        "pertiesChanged\"><arg name=\"interface\" type=\"s\" direction=\"" +
+        "out\"></arg><arg name=\"changed_properties\" type=\"a{sv}\" dire" +
+        "ction=\"out\"></arg><arg name=\"invalidates_properties\" type=\"" +
+        "as\" direction=\"out\"></arg></signal></interface><interface nam" +
+        "e=\"dev.sinty.Core1\"><method name=\"AdmitScreen\"><arg type=\"s" +
+        "\" direction=\"in\"></arg><arg type=\"s\" direction=\"in\"></arg" +
+        "></method><method name=\"Backup\"><arg type=\"h\" direction=\"in" +
+        "\"></arg><arg type=\"s\" direction=\"out\"></arg></method><metho" +
+        "d name=\"CancelPairing\"></method><method name=\"ConfirmPairing" +
+        "\"><arg type=\"s\" direction=\"in\"></arg></method><method name=" +
+        "\"DirectNetwork\"><arg type=\"s\" direction=\"out\"></arg><arg t" +
+        "ype=\"s\" direction=\"out\"></arg></method><method name=\"Restor" +
+        "e\"><arg type=\"h\" direction=\"in\"></arg><arg type=\"s\" direc" +
+        "tion=\"in\"></arg></method><method name=\"RevokeScreen\"><arg ty" +
+        "pe=\"s\" direction=\"in\"></arg></method><method name=\"SetForm" +
+        "\"><arg type=\"s\" direction=\"in\"></arg></method><method name=" +
+        "\"SetUsbMode\"><arg type=\"s\" direction=\"in\"></arg></method><" +
+        "method name=\"StartPairing\"><arg type=\"s\" direction=\"out\"><" +
+        "/arg></method><signal name=\"PairingRequest\"><arg name=\"screen" +
+        "\" type=\"s\"></arg></signal><signal name=\"PairingFinished\"><a" +
+        "rg name=\"screen\" type=\"s\"></arg><arg name=\"result\" type=\"" +
+        "s\"></arg></signal><signal name=\"PhoneCommand\"><arg name=\"dev" +
+        "ice\" type=\"s\"></arg><arg name=\"command\" type=\"s\"></arg></" +
+        "signal><signal name=\"Approach\"><arg name=\"screen\" type=\"s\"" +
+        "></arg><arg name=\"side\" type=\"s\"></arg><arg name=\"position" +
+        "\" type=\"d\"></arg><arg name=\"progress\" type=\"d\"></arg></si" +
+        "gnal><property name=\"Screens\" type=\"a(ssb)\" access=\"read\">" +
+        "<annotation name=\"org.freedesktop.DBus.Property.EmitsChangedSig" +
+        "nal\" value=\"true\"></annotation></property><property name=\"Pa" +
+        "iring\" type=\"b\" access=\"read\"><annotation name=\"org.freede" +
+        "sktop.DBus.Property.EmitsChangedSignal\" value=\"true\"></annota" +
+        "tion></property><property name=\"PairingScreen\" type=\"s\" acce" +
+        "ss=\"read\"><annotation name=\"org.freedesktop.DBus.Property.Emi" +
+        "tsChangedSignal\" value=\"true\"></annotation></property><proper" +
+        "ty name=\"Route\" type=\"s\" access=\"read\"><annotation name=\"" +
+        "org.freedesktop.DBus.Property.EmitsChangedSignal\" value=\"true" +
+        "\"></annotation></property><property name=\"Direct\" type=\"s\" " +
+        "access=\"read\"><annotation name=\"org.freedesktop.DBus.Property" +
+        ".EmitsChangedSignal\" value=\"true\"></annotation></property><pr" +
+        "operty name=\"Phone\" type=\"s\" access=\"read\"><annotation nam" +
+        "e=\"org.freedesktop.DBus.Property.EmitsChangedSignal\" value=\"t" +
+        "rue\"></annotation></property><property name=\"UsbMode\" type=\"" +
+        "s\" access=\"read\"><annotation name=\"org.freedesktop.DBus.Prop" +
+        "erty.EmitsChangedSignal\" value=\"true\"></annotation></property" +
+        "><property name=\"Form\" type=\"s\" access=\"read\"><annotation " +
+        "name=\"org.freedesktop.DBus.Property.EmitsChangedSignal\" value=" +
+        "\"true\"></annotation></property><property name=\"Encoder\" type" +
+        "=\"s\" access=\"read\"><annotation name=\"org.freedesktop.DBus.P" +
+        "roperty.EmitsChangedSignal\" value=\"false\"></annotation></prop" +
+        "erty><property name=\"Port\" type=\"i\" access=\"read\"><annotat" +
+        "ion name=\"org.freedesktop.DBus.Property.EmitsChangedSignal\" va" +
+        "lue=\"false\"></annotation></property><property name=\"Name\" ty" +
+        "pe=\"s\" access=\"read\"><annotation name=\"org.freedesktop.DBus" +
+        ".Property.EmitsChangedSignal\" value=\"true\"></annotation></pro" +
+        "perty><property name=\"ID\" type=\"s\" access=\"read\"><annotati" +
+        "on name=\"org.freedesktop.DBus.Property.EmitsChangedSignal\" val" +
+        "ue=\"true\"></annotation></property><property name=\"PublicKey\"" +
+        " type=\"s\" access=\"read\"><annotation name=\"org.freedesktop.D" +
+        "Bus.Property.EmitsChangedSignal\" value=\"true\"></annotation></" +
+        "property><property name=\"Identity\" type=\"s\" access=\"read\">" +
+        "<annotation name=\"org.freedesktop.DBus.Property.EmitsChangedSig" +
+        "nal\" value=\"true\"></annotation></property></interface><interf" +
+        "ace name=\"org.freedesktop.DBus.Peer\"><method name=\"Ping\"></m" +
+        "ethod><method name=\"GetMachineId\"><arg name=\"machine_uuid\" t" +
+        "ype=\"s\" direction=\"out\"></arg></method></interface></node>"
+}

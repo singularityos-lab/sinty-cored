@@ -1,0 +1,1364 @@
+package sinty.cored
+
+import linux
+import sinty.core
+import std.bytes
+import std.collections
+import std.env
+import std.io
+import std.text
+import texts
+import users
+import v4l2
+
+fn socketDescriptor() i32 {
+    3
+}
+
+fn say(line String) void {
+    // A daemon that stopped reading has let the helper go already.
+    discard io.WriteStdoutText(line + "\n")
+}
+
+fn sendAll(descriptor i32, data bytes.Bytes) bool {
+    match linux.WriteAll(descriptor, data) {
+        Ok: true
+        Err(error): false
+    }
+}
+
+// Lines the daemon sent on standard input.
+struct orders {
+    pending String
+    ended bool
+
+    // Reads what arrived, without waiting once input may not block.
+    fn Read(&self) void {
+        while true {
+            const chunk = linux.ReadSome(0, 4096) else error {
+                if !linux.NothingYet(error) {
+                    self.ended = true
+                }
+                return
+            }
+            if byteCount(chunk) == 0 {
+                self.ended = true
+                return
+            }
+            self.pending += texts.Lossy(chunk)
+        }
+    }
+
+    // Takes the next whole line.
+    fn Next(&self) Option<String> {
+        if !text.Contains(self.pending, "\n") return .None
+        const cut = texts.Cut(self.pending, "\n")
+        const line = text.Copy(cut.Before)
+        self.pending = text.Copy(cut.After)
+        .Some(line)
+    }
+
+    // Waits for the next whole line; nothing once input ended.
+    fn Wait(&self) Option<String> {
+        while true {
+            match self.Next() {
+                Some(line): {
+                    return .Some(line)
+                }
+                None: {}
+            }
+            const chunk = linux.ReadSome(0, 65536) else {
+                return .None
+            }
+            if byteCount(chunk) == 0 return .None
+            self.pending += texts.Lossy(chunk)
+        }
+        .None
+    }
+}
+
+fn noOrders() own orders {
+    own orders { pending = "" ended = false }
+}
+
+// Runs the helper of one connection of a screen.
+fn runPeer() i32 {
+    var given = noOrders()
+    const first = match given.Wait() {
+        Some(line): line
+        None: {
+            return 1
+        }
+    }
+    const fields = texts.Fields(first)
+    if fields.Len() != 5 return 1
+    if fields.At(0) == "pair" {
+        return runPair(
+            &given,
+            fields.At(1),
+            core.UnhexText(fields.At(2)),
+            numberIn(fields.At(3)),
+            fields.At(4)
+        )
+    }
+    if fields.At(0) != "session" return 1
+    var screens = core.NoCoreScreens()
+    var codecs = texts.NewList()
+    while true {
+        const line = match given.Wait() {
+            Some(found): found
+            None: {
+                return 1
+            }
+        }
+        if line == "ready" break
+        const words = texts.Fields(line)
+        if words.Len() == 3 && words.At(0) == "screen" {
+            screens.Trust(words.At(1), core.UnhexText(words.At(2)))
+        }
+        if words.Len() > 1 && words.At(0) == "codec" {
+            codecs.Append(text.Copy(texts.Cut(line, " ").After))
+        }
+    }
+    const place = own sessionPlace {
+        socket = core.UnhexText(fields.At(3))
+        owner = numberIn(fields.At(4))
+        codecs = codecs
+    }
+    runSession(&given, fields.At(1), fields.At(2), place, $screens)
+}
+
+fn identityOf(seed String) Option<own core.Identity> {
+    match core.IdentityOf(core.UnhexBytes(seed)) {
+        Ok(found): .Some(found)
+        Err(reason): .None
+    }
+}
+
+fn pairOutcome(error core.PairError) String {
+    match error {
+        WrongCode: "wrong-code"
+        Cancelled: "cancelled"
+        Commit: "failed"
+        Peer: "failed"
+        Rejected: "failed"
+        Protocol: "failed"
+    }
+}
+
+fn flush(&outbox collections.Queue<own bytes.Bytes>) void {
+    while outbox.Len() > 0 {
+        match outbox.Dequeue() {
+            Some(data): {
+                // A screen that left is noticed on the next read.
+                discard sendAll(socketDescriptor(), data)
+            }
+            None: {}
+        }
+    }
+}
+
+fn leftMilliseconds(until u64) i64 {
+    const now = nowMilliseconds()
+    if now >= until return 0
+    const left = i64.From(until - now) else {
+        return 1000
+    }
+    left
+}
+
+// Where a pairing stands after a message of the screen: nothing while
+// it goes on, the result once it ended.
+fn pairMessages(
+    &reader core.WireReader,
+    &pairing core.CorePairing,
+    &state pairState
+) Option<String> {
+    while true {
+        const next = reader.Next() else {
+            return .Some("failed")
+        }
+        const message = match next {
+            Some(found): found
+            None: {
+                return .None
+            }
+        }
+        const step = pairing.Receive(message) else error {
+            flush(&pairing.Outbox)
+            return .Some(pairOutcome(error))
+        }
+        flush(&pairing.Outbox)
+        match step {
+            Ask: {
+                state.asking = true
+                say("request " + core.HexOf(pairing.ScreenName))
+            }
+            Paired: {
+                say("paired " + pairing.Peer.ID + " " + core.HexOf(pairing.Peer.Name))
+                return .Some("paired")
+            }
+            Wait: {}
+            Show: {}
+        }
+    }
+    .None
+}
+
+// Tells whether a pairing waits for the code typed on the Core.
+struct pairState {
+    asking bool
+}
+
+// Follows what the daemon sent during a pairing: the code typed on the
+// Core, or an end; an exit code once the pairing ended.
+fn pairOrders(&given orders, &pairing core.CorePairing, &state pairState) Option<i32> {
+    while true {
+        const line = match given.Next() {
+            Some(found): found
+            None: {
+                if given.ended return .Some(1)
+                return .None
+            }
+        }
+        const words = texts.Fields(line)
+        if words.Len() == 0 continue
+        if words.At(0) == "cancel" || words.At(0) == "stop" {
+            const error = pairing.Cancel()
+            flush(&pairing.Outbox)
+            say("result " + pairOutcome(error))
+            return .Some(0)
+        }
+        if words.At(0) != "code" || words.Len() != 2 || !state.asking continue
+        state.asking = false
+        const answered = pairing.Answer(core.UnhexText(words.At(1)))
+        flush(&pairing.Outbox)
+        match answered {
+            Ok(step): {}
+            Err(error): {
+                say("result " + pairOutcome(error))
+                return .Some(0)
+            }
+        }
+    }
+    .None
+}
+
+// Runs one pairing: the screen's messages on the socket, the code typed
+// on the Core from the daemon.
+fn runPair(&given orders, seed String, name String, window u64, head String) i32 {
+    const me = match identityOf(seed) {
+        Some(found): found
+        None: {
+            say("result failed")
+            return 1
+        }
+    }
+    const until = nowMilliseconds() + window + 10000
+    var pairing = core.NewCorePairing(me, name)
+    var reader = core.NewWireReader()
+    var state = pairState { asking = false }
+    reader.Feed(core.UnhexBytes(head)) else {
+        say("result failed")
+        return 0
+    }
+    match pairMessages(&reader, &pairing, &state) {
+        Some(result): {
+            if result != "paired" {
+                say("result " + result)
+            }
+            return 0
+        }
+        None: {}
+    }
+    // Without non-blocking input the helper would wait on the daemon.
+    discard linux.DoNotWait(0)
+    const poller = linux.NewPoller() else {
+        say("result failed")
+        return 1
+    }
+    poller.Watch(socketDescriptor(), 1) else {
+        say("result failed")
+        return 1
+    }
+    poller.Watch(0, 2) else {
+        say("result failed")
+        return 1
+    }
+    while nowMilliseconds() < until {
+        const ready = poller.Wait(leftMilliseconds(until)) else {
+            say("result failed")
+            return 1
+        }
+        if ready.TimedOut break
+        if ready.Token == 2 {
+            given.Read()
+            match pairOrders(&given, &pairing, &state) {
+                Some(code): {
+                    return code
+                }
+                None: {}
+            }
+            continue
+        }
+        const chunk = linux.ReadSome(socketDescriptor(), 65536) else {
+            say("result failed")
+            return 0
+        }
+        if byteCount(chunk) == 0 {
+            say("result failed")
+            return 0
+        }
+        reader.Feed(chunk) else {
+            say("result failed")
+            return 0
+        }
+        match pairMessages(&reader, &pairing, &state) {
+            Some(result): {
+                if result != "paired" {
+                    say("result " + result)
+                }
+                return 0
+            }
+            None: {}
+        }
+    }
+    say("result failed")
+    0
+}
+
+// The screens the daemon trusts, for the opening of a session.
+struct trustedList implements core.Trusted {
+    screens own core.CoreScreens
+
+    fn NameOf(&self, id String) Option<String> {
+        self.screens.NameOf(id)
+    }
+}
+
+// Where the desktop of a session is: its socket, or `-` when there is
+// none, and whose it is.
+struct sessionPlace {
+    socket String
+    owner u64
+    codecs texts.List
+}
+
+// Opens encoders of one hardware codec for the sizes a session needs.
+struct hardwareCodec implements core.StreamHardware {
+    codec v4l2.Codec
+
+    fn Open(&self, width u32, height u32) Result<own core.StreamCoder, String> {
+        const made = v4l2.NewEncoder(self.codec, u64.From(width), u64.From(height)) else reason {
+            return .Err(reason)
+        }
+        .Ok(own hardwareCoder { encoder = made })
+    }
+}
+
+// Codes frames on a hardware encoder.
+struct hardwareCoder implements core.StreamCoder {
+    encoder own v4l2.Encoder
+
+    fn Encode(&self, pixels bytes.Bytes, stride u64) Result<own bytes.Bytes, String> {
+        self.encoder.Encode(pixels, stride)
+    }
+
+    fn Format(self) u32 {
+        const format = u32.From(self.encoder.Format()) else {
+            return 0
+        }
+        format
+    }
+
+    fn Close(&self) void {
+        self.encoder.Close()
+    }
+}
+
+// Picks the first codec, best first, whose format the screen takes.
+fn pickCodec(codecs texts.List, accepted texts.List) Option<v4l2.Codec> {
+    var index = 0
+    while index < codecs.Len() {
+        const line = codecs.At(index)
+        index += 1
+        match v4l2.ParseCodec(line) {
+            Some(codec): {
+                if accepted.Contains(v4l2.Name(codec.Format)) return .Some(codec)
+            }
+            None: {}
+        }
+    }
+    .None
+}
+
+// Waits for one whole message of the screen until a deadline.
+fn waitMessage(&reader core.WireReader, until u64) Option<own core.Message> {
+    while true {
+        const next = reader.Next() else {
+            return .None
+        }
+        match next {
+            Some(message): {
+                return .Some(message)
+            }
+            None: {}
+        }
+        const poller = linux.NewPoller() else {
+            return .None
+        }
+        poller.Watch(socketDescriptor(), 1) else {
+            return .None
+        }
+        const ready = poller.Wait(leftMilliseconds(until)) else {
+            return .None
+        }
+        if ready.TimedOut return .None
+        const chunk = linux.ReadSome(socketDescriptor(), 65536) else {
+            return .None
+        }
+        if byteCount(chunk) == 0 return .None
+        reader.Feed(chunk) else {
+            return .None
+        }
+    }
+    .None
+}
+
+// Opens the encrypted channel of a session; nothing when the screen is
+// not trusted or the opening failed.
+fn openChannel(
+    &reader core.WireReader,
+    me core.Identity,
+    $screens own core.CoreScreens
+) Option<own core.Session> {
+    const until = nowMilliseconds() + greeting()
+    var opening = core.NewCoreOpening(me)
+    var trusted = own trustedList { screens = screens }
+    const hello = match waitMessage(&reader, until) {
+        Some(found): found
+        None: {
+            return .None
+        }
+    }
+    const opened = opening.Open(hello, &trusted)
+    flush(&opening.Outbox)
+    match opened {
+        Ok: {}
+        Err(error): {
+            return .None
+        }
+    }
+    const proof = match waitMessage(&reader, until) {
+        Some(found): found
+        None: {
+            return .None
+        }
+    }
+    const proven = opening.Proof(proof)
+    flush(&opening.Outbox)
+    match proven {
+        Ok(session): .Some(session)
+        Err(error): .None
+    }
+}
+
+// Runs one session: shows the desktop to the screen, or only takes its
+// input, clipboard and drags when the screen asked for input alone.
+fn runSession(
+    &given orders,
+    seed String,
+    head String,
+    place sessionPlace,
+    $screens own core.CoreScreens
+) i32 {
+    const me = match identityOf(seed) {
+        Some(found): found
+        None: {
+            return 1
+        }
+    }
+    var reader = core.NewWireReader()
+    reader.Feed(core.UnhexBytes(head)) else {
+        return 0
+    }
+    const channel = match openChannel(&reader, me, $screens) {
+        Some(found): found
+        None: {
+            return 0
+        }
+    }
+    var link = own screenLink { session = channel failed = false }
+    if place.socket == "" {
+        link.Send(core.StreamNotice(), core.TextBytes(core.NoDesktop()))
+        return 0
+    }
+    const connected = core.ConnectDesktop(place.socket) else reason {
+        link.Send(core.StreamNotice(), core.TextBytes(reason))
+        return 0
+    }
+    var desktop = connected
+    if !desktop.CanCapture() || !desktop.CanInject() {
+        desktop.Close()
+        link.Send(
+            core.StreamNotice(),
+            core.TextBytes("the desktop does not allow screen sharing")
+        )
+        return 0
+    }
+    match desktop.StartInput(link.session.Layout) {
+        Ok: {}
+        Err(reason): {
+            desktop.Close()
+            link.Send(core.StreamNotice(), core.TextBytes(reason))
+            return 0
+        }
+    }
+    var inFlight i64 = 0
+    if link.session.Codecs.Contains(core.FeatureShown()) {
+        inFlight = 2
+    }
+    var parts u64 = 0
+    if link.session.Codecs.Contains(core.FeatureSplit()) {
+        parts = linux.Processors()
+    }
+    const inputOnly = link.session.Codecs.Contains(core.FeatureInput())
+    var device = ""
+    var hardware Option<own core.StreamHardware> = .None
+    if !inputOnly {
+        match pickCodec(place.codecs, link.session.Codecs) {
+            Some(codec): {
+                device = text.Copy(codec.Path)
+                hardware = .Some(own hardwareCodec { codec = codec })
+            }
+            None: {}
+        }
+    }
+    const made = core.NewStreamSender(parts, inFlight, $hardware) else reason {
+        desktop.Close()
+        return 1
+    }
+    var flag = "0"
+    if inputOnly {
+        flag = "1"
+    }
+    say("open " + link.session.Peer.ID + " " + core.HexOf(link.session.Peer.Name) + " " + flag)
+    if device != "" {
+        say("encoder " + core.HexOf(device))
+    }
+    var shown = own showing {
+        link = link
+        reader = reader
+        desktop = desktop
+        sender = made
+        inputOnly = inputOnly
+        capturing = false
+        width = 0
+        height = 0
+        nextSize = 0
+        carry = core.NewPasteLink("", core.NoCarryOwner())
+        carrying = false
+        clipboard = .None
+        share = .None
+        dragging = false
+        leaving = 0
+        shareTokens = collections.NewQueue<u64>()
+    }
+    if inputOnly {
+        shown.startCarrying(place)
+    }
+    shown.Run(&given)
+}
+
+// Seals messages for the screen and sends them.
+struct screenLink {
+    session own core.Session
+    failed bool
+
+    fn Send(&self, kind u64, data bytes.Bytes) void {
+        if self.failed return
+        const sealed = self.session.Seal(kind, data) else {
+            self.failed = true
+            return
+        }
+        if !sendAll(socketDescriptor(), sealed) {
+            self.failed = true
+        }
+    }
+}
+
+fn leavingNone() u64 {
+    0
+}
+
+fn leavingLookup() u64 {
+    1
+}
+
+fn leavingRead() u64 {
+    2
+}
+
+// A session that runs: what it shows, what it takes and carries.
+struct showing {
+    link own screenLink
+    reader own core.WireReader
+    desktop own core.WaylandDesktop
+    sender own core.StreamSender
+    inputOnly bool
+    capturing bool
+    width i64
+    height i64
+    nextSize u64
+    carry own core.PasteLink
+    carrying bool
+    clipboard Option<own core.WaylandClipboard>
+    share Option<own core.WaylandShare>
+    dragging bool
+    leaving u64
+    shareTokens own collections.Queue<u64>
+
+    fn startCarrying(&self, place sessionPlace) void {
+        const where = receivedPlace(place.owner)
+        self.carry = core.NewPasteLink(where.dir, where.owner)
+        self.carrying = true
+        match core.OpenClipboard(place.socket) {
+            Ok(found): {
+                self.clipboard = .Some(found)
+            }
+            Err(reason): {
+                note("clipboard not shared: " + reason)
+                return
+            }
+        }
+        match core.OpenShare(place.socket) {
+            Ok(found): {
+                var handle = found
+                if handle.CanDrag() {
+                    self.share = .Some(handle)
+                    return
+                }
+                handle.Close()
+            }
+            Err(reason): {}
+        }
+    }
+
+    fn clipboardDescriptor(&self) i32 {
+        var descriptor i32 = 0 - 1
+        var taken = replace self.clipboard with .None
+        match taken {
+            Some(found): {
+                var handle = found
+                descriptor = handle.Descriptor()
+                self.clipboard = .Some(handle)
+            }
+            None: {}
+        }
+        descriptor
+    }
+
+    fn shareDescriptor(&self) i32 {
+        var descriptor i32 = 0 - 1
+        var taken = replace self.share with .None
+        match taken {
+            Some(found): {
+                var handle = found
+                descriptor = handle.Descriptor()
+                self.share = .Some(handle)
+            }
+            None: {}
+        }
+        descriptor
+    }
+
+    // Serves the session until the screen leaves or the daemon stops it.
+    fn Run(&self, &given orders) i32 {
+        // Without non-blocking input the helper would wait on the daemon.
+        discard linux.DoNotWait(0)
+        const poller = linux.NewPoller() else {
+            self.close()
+            return 1
+        }
+        const code = self.serve(poller, &given)
+        self.close()
+        code
+    }
+
+    fn watchAll(&self, poller linux.Poller) bool {
+        match poller.Watch(socketDescriptor(), 1) {
+            Ok: {}
+            Err(error): {
+                return false
+            }
+        }
+        match poller.Watch(0, 2) {
+            Ok: {}
+            Err(error): {
+                return false
+            }
+        }
+        match poller.Watch(self.desktop.Descriptor(), 3) {
+            Ok: {}
+            Err(error): {
+                return false
+            }
+        }
+        const board = self.clipboardDescriptor()
+        if board >= 0 {
+            // Without the watch the clipboard is read at the next wake.
+            discard poller.Watch(board, 4)
+        }
+        const drags = self.shareDescriptor()
+        if drags >= 0 {
+            // Without the watch drags are read at the next wake.
+            discard poller.Watch(drags, 5)
+        }
+        true
+    }
+
+    fn serve(&self, poller linux.Poller, &given orders) i32 {
+        if !self.watchAll(poller) return 1
+        if self.inputOnly {
+            self.sendSize(true)
+        }
+        while !self.link.failed {
+            if !self.inputOnly {
+                self.grab()
+            }
+            const ready = poller.Wait(self.waitFor()) else {
+                return 1
+            }
+            const code = self.woke(ready.Token, &given)
+            if code >= 0 return code
+            if self.carrying {
+                self.dispatchClipboard()
+                self.dispatchShare()
+            }
+            self.expire()
+            if self.inputOnly {
+                self.sendSize(false)
+            }
+            self.sendCarried()
+        }
+        0
+    }
+
+    // Acts on what woke the session; an exit code once it ends, below
+    // zero while it goes on.
+    fn woke(&self, token u64, &given orders) i32 {
+        if token == 2 {
+            given.Read()
+            if self.ordered(&given) || given.ended {
+                self.link.Send(core.StreamNotice(), core.TextBytes("stopped"))
+                return 0
+            }
+        }
+        if token == 1 && !self.received() return 0
+        if token != 3 return 0 - 1
+        match self.desktop.Dispatch() {
+            Ok: {}
+            Err(reason): {
+                note("desktop: " + reason)
+                return 1
+            }
+        }
+        if !self.captured() return 1
+        0 - 1
+    }
+
+    fn ordered(&self, &given orders) bool {
+        while true {
+            const line = match given.Next() {
+                Some(found): found
+                None: {
+                    return false
+                }
+            }
+            if line == "stop" return true
+        }
+        false
+    }
+
+    fn deadlines(&self) u64 {
+        var soonest u64 = 0
+        if self.inputOnly {
+            soonest = self.nextSize
+        }
+        match self.desktop.CaptureDeadline() {
+            Some(at): {
+                soonest = earlier(soonest, at)
+            }
+            None: {}
+        }
+        var board = replace self.clipboard with .None
+        match board {
+            Some(found): {
+                var handle = found
+                match handle.ReadDeadline() {
+                    Some(at): {
+                        soonest = earlier(soonest, at)
+                    }
+                    None: {}
+                }
+                self.clipboard = .Some(handle)
+            }
+            None: {}
+        }
+        var sharing = replace self.share with .None
+        match sharing {
+            Some(found): {
+                var handle = found
+                match handle.Deadline() {
+                    Some(at): {
+                        soonest = earlier(soonest, at)
+                    }
+                    None: {}
+                }
+                self.share = .Some(handle)
+            }
+            None: {}
+        }
+        match self.carry.Deadline() {
+            Some(at): {
+                soonest = earlier(soonest, millisecondsOf(at))
+            }
+            None: {}
+        }
+        soonest
+    }
+
+    fn waitFor(&self) i64 {
+        const now = nowMilliseconds()
+        const soonest = self.deadlines()
+        if soonest == 0 return 0 - 1
+        if soonest <= now return 0
+        const left = i64.From(soonest - now) else {
+            return 1000
+        }
+        left
+    }
+
+    fn sendSize(&self, first bool) void {
+        const now = nowMilliseconds()
+        if !first && now < self.nextSize return
+        self.nextSize = now + 1000
+        const size = self.desktop.Size()
+        if !first && size.Width == self.width && size.Height == self.height return
+        self.width = size.Width
+        self.height = size.Height
+        self.link.Send(core.StreamSize(), core.SizeMessage(size.Width, size.Height))
+    }
+
+    // Starts the next capture when the screen has room for a frame.
+    fn grab(&self) void {
+        if self.capturing || !self.sender.Ready() return
+        self.sender.Take()
+        match self.desktop.StartCapture(true, self.sender.OnDamage()) {
+            Ok: {
+                self.capturing = true
+            }
+            Err(reason): {
+                self.sender.Refund()
+                note("capture: " + reason)
+                self.link.failed = true
+            }
+        }
+    }
+
+    // Sends the frame a capture gave; false when the capture failed.
+    fn captured(&self) bool {
+        const taken = match self.desktop.TakeCaptured() {
+            Some(found): found
+            None: {
+                return true
+            }
+        }
+        self.capturing = false
+        var done = taken
+        if done.Failure != "" {
+            note("capture: " + done.Failure)
+            return false
+        }
+        const frame = match done.TakeFrame() {
+            Some(found): found
+            None: {
+                self.sender.Refund()
+                return true
+            }
+        }
+        const made = self.sender.Frame(core.StreamFrame {
+            Width = frame.Width
+            Height = frame.Height
+            Stride = frame.Stride
+            Pixels = core.CopiedBytes(frame.Pixels)
+        }) else reason {
+            note("frame: " + reason)
+            return false
+        }
+        match made {
+            Some(out): self.link.Send(out.Kind, out.Data)
+            None: {}
+        }
+        true
+    }
+
+    // Reads what the screen sent; false once it left.
+    fn received(&self) bool {
+        const chunk = linux.ReadSome(socketDescriptor(), 65536) else {
+            return false
+        }
+        if byteCount(chunk) == 0 return false
+        self.reader.Feed(chunk) else {
+            return false
+        }
+        while true {
+            const next = self.reader.Next() else {
+                return false
+            }
+            const message = match next {
+                Some(found): found
+                None: {
+                    return true
+                }
+            }
+            const plain = self.link.session.Open(message) else {
+                return false
+            }
+            const taken = self.sender.Received(plain.Kind, plain.Payload) else reason {
+                return false
+            }
+            var input = taken
+            if input.Carried {
+                if self.carrying {
+                    const event = self.carry.Receive(input.Kind, input.Data, nowMicroseconds())
+                    self.pasted($event)
+                }
+                continue
+            }
+            const events = replace input.Events with collections.NewQueue<core.InputEvent>()
+            if events.Len() > 0 {
+                core.ApplyInput(&self.desktop, $events)
+            }
+            if !self.inputOnly continue
+            while input.Approaches.Len() > 0 {
+                match input.Approaches.Dequeue() {
+                    Some(approach): say(approachLine(approach))
+                    None: {}
+                }
+            }
+        }
+        true
+    }
+
+    // Acts on what the other side's clipboard and drags asked for.
+    fn pasted(&self, $event own core.PasteEvent) void {
+        var told = event
+        while told.Ready.Len() > 0 {
+            match told.Ready.Dequeue() {
+                Some(one): self.answer(one.Token, one.Data)
+                None: {}
+            }
+        }
+        const kind = pasteKindNumber(told.Kind)
+        if kind == 1 {
+            var board = replace self.clipboard with .None
+            match board {
+                Some(found): {
+                    var handle = found
+                    const provider = told.Provider
+                    handle.SetWith(&told.Items, provider)
+                    self.clipboard = .Some(handle)
+                }
+                None: {}
+            }
+            return
+        }
+        if kind == 2 {
+            const provider = told.Provider
+            self.startDrag(&told.Items, provider)
+            return
+        }
+        if kind == 5 {
+            self.leaveDrag()
+        }
+    }
+
+    fn startDrag(&self, &items core.ClipItems, provider u64) void {
+        var taken = replace self.share with .None
+        var handle = match taken {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        if self.dragging {
+            handle.CancelDrag()
+            handle.CloseDrag()
+            self.dragging = false
+        }
+        match handle.StartDrag(&items, provider) {
+            Ok: {
+                self.dragging = true
+            }
+            Err(reason): {
+                note("drag not started: " + reason)
+                self.carry.DragDone(false)
+            }
+        }
+        self.share = .Some(handle)
+    }
+
+    fn leaveDrag(&self) void {
+        var taken = replace self.share with .None
+        var handle = match taken {
+            Some(found): found
+            None: {
+                self.giveBack(core.NoClipItems())
+                return
+            }
+        }
+        if self.dragging {
+            handle.CancelDrag()
+            self.dragging = false
+            self.share = .Some(handle)
+            self.giveBack(core.NoClipItems())
+            return
+        }
+        handle.StartLookup()
+        self.leaving = leavingLookup()
+        self.share = .Some(handle)
+    }
+
+    fn giveBack(&self, $items own core.ClipItems) void {
+        var given = items
+        match self.carry.GiveBack(&given) {
+            Ok: {}
+            Err(reason): note("drag not given back: " + reason)
+        }
+    }
+
+    fn answer(&self, token u64, data bytes.Bytes) void {
+        var count = self.shareTokens.Len()
+        var shared = false
+        while count > 0 {
+            count -= 1
+            match self.shareTokens.Dequeue() {
+                Some(one): {
+                    if one == token {
+                        shared = true
+                        continue
+                    }
+                    self.shareTokens.Enqueue(one)
+                }
+                None: {}
+            }
+        }
+        if shared {
+            var sharing = replace self.share with .None
+            match sharing {
+                Some(found): {
+                    var handle = found
+                    handle.Answer(token, data)
+                    self.share = .Some(handle)
+                }
+                None: {}
+            }
+            return
+        }
+        var board = replace self.clipboard with .None
+        match board {
+            Some(found): {
+                var handle = found
+                handle.Answer(token, data)
+                self.clipboard = .Some(handle)
+            }
+            None: {}
+        }
+    }
+
+    // Reads the clipboard: what changed goes to the other side, what a
+    // local program pastes is answered.
+    fn dispatchClipboard(&self) void {
+        var board = replace self.clipboard with .None
+        var handle = match board {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        match handle.Dispatch() {
+            Ok: {}
+            Err(reason): note("clipboard: " + reason)
+        }
+        if handle.TakeChanged() {
+            handle.StartRead()
+        }
+        const read = handle.TakeRead()
+        var asked = handle.TakeRequests()
+        self.clipboard = .Some(handle)
+        match read {
+            Some(found): self.offer($found)
+            None: {}
+        }
+        self.provide(&asked, false)
+    }
+
+    // Reads the drags: how a drag from the other side ended, and what a
+    // drag leaving this side carries.
+    fn dispatchShare(&self) void {
+        var sharing = replace self.share with .None
+        var handle = match sharing {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        match handle.Dispatch() {
+            Ok: {}
+            Err(reason): note("drags: " + reason)
+        }
+        var asked = handle.TakeRequests()
+        const outcome = handle.TakeDragOutcome()
+        var dropped = false
+        var ended = false
+        match outcome {
+            Some(result): {
+                handle.CloseDrag()
+                dropped = result
+                ended = true
+            }
+            None: {}
+        }
+        var back = self.lookedUp(&handle)
+        self.share = .Some(handle)
+        self.provide(&asked, true)
+        if ended && self.dragging {
+            self.dragging = false
+            self.carry.DragDone(dropped)
+        }
+        if self.leaving == leavingDone() {
+            self.leaving = leavingNone()
+            const items = replace back with core.NoClipItems()
+            self.giveBack($items)
+        }
+    }
+
+    // Follows a drag that left this side, and returns what it carries
+    // once read.
+    fn lookedUp(&self, &handle core.WaylandShare) own core.ClipItems {
+        if self.leaving == leavingLookup() {
+            const lookup = match handle.TakeLookup() {
+                Some(found): found
+                None: {
+                    return core.NoClipItems()
+                }
+            }
+            if !lookup.Present || lookup.Failure != "" {
+                self.leaving = leavingDone()
+                return core.NoClipItems()
+            }
+            handle.ReadDrag()
+            self.leaving = leavingRead()
+            return core.NoClipItems()
+        }
+        if self.leaving != leavingRead() return core.NoClipItems()
+        const read = match handle.TakeRead() {
+            Some(found): found
+            None: {
+                return core.NoClipItems()
+            }
+        }
+        self.leaving = leavingDone()
+        handle.FinishDrag(false)
+        handle.CloseDragOffer()
+        var done = read
+        if done.Failure != "" return core.NoClipItems()
+        replace done.Items with core.NoClipItems()
+    }
+
+    fn offer(&self, $read own core.ClipboardRead) void {
+        var done = read
+        if done.Failure != "" return
+        var items = replace done.Items with core.NoClipItems()
+        match self.carry.Offer(&items) {
+            Ok: {}
+            Err(reason): note("clipboard not shared: " + reason)
+        }
+    }
+
+    // Answers what local programs paste from the other side, at once or
+    // once the files behind it arrived.
+    fn provide(&self, &asked collections.Queue<own core.ClipRequest>, shared bool) void {
+        while asked.Len() > 0 {
+            const next = asked.Dequeue()
+            const request = match next {
+                Some(found): found
+                None: {
+                    return
+                }
+            }
+            if shared {
+                self.shareTokens.Enqueue(request.Token)
+            }
+            const given = self.carry.Provide(
+                request.Provider,
+                request.Mime,
+                request.Data,
+                request.Token,
+                nowMicroseconds()
+            )
+            match given {
+                Some(data): self.answer(request.Token, data)
+                None: {}
+            }
+        }
+    }
+
+    fn expire(&self) void {
+        const now = nowMilliseconds()
+        self.desktop.Expire(now)
+        var board = replace self.clipboard with .None
+        match board {
+            Some(found): {
+                var handle = found
+                handle.Expire(now)
+                self.clipboard = .Some(handle)
+            }
+            None: {}
+        }
+        var sharing = replace self.share with .None
+        match sharing {
+            Some(found): {
+                var handle = found
+                handle.Expire(now)
+                self.share = .Some(handle)
+            }
+            None: {}
+        }
+        if self.carrying {
+            const event = self.carry.Expire(nowMicroseconds())
+            self.pasted($event)
+        }
+    }
+
+    fn sendCarried(&self) void {
+        if !self.carrying return
+        while !self.link.failed {
+            match self.carry.NextMessage() {
+                Some(out): self.link.Send(out.Kind, out.Data)
+                None: {
+                    return
+                }
+            }
+        }
+    }
+
+    fn close(&self) void {
+        if self.carrying {
+            self.carry.Close()
+        }
+        var sharing = replace self.share with .None
+        match sharing {
+            Some(found): {
+                var handle = found
+                if self.dragging {
+                    handle.CancelDrag()
+                    handle.CloseDrag()
+                }
+                handle.Close()
+            }
+            None: {}
+        }
+        var board = replace self.clipboard with .None
+        match board {
+            Some(found): {
+                var handle = found
+                handle.Close()
+            }
+            None: {}
+        }
+        self.desktop.Close()
+    }
+}
+
+fn leavingDone() u64 {
+    3
+}
+
+fn pasteKindNumber(kind core.PasteKind) u64 {
+    match kind {
+        Nothing: 0
+        Apply: 1
+        Drag: 2
+        DragBack: 3
+        DragDone: 4
+        DragLeave: 5
+    }
+}
+
+fn byteCount(data bytes.Bytes) u64 {
+    const size = data.Len() else {
+        return 0
+    }
+    size
+}
+
+fn earlier(soonest u64, at u64) u64 {
+    if soonest == 0 || at < soonest return at
+    soonest
+}
+
+// Writes an approach so the daemon reads back the same numbers.
+fn approachLine(approach core.Approach) String {
+    const along = core.ApproachAlong(approach)
+    const value = core.ApproachValue(approach)
+    "approach " + texts.FormatUnsigned(u64.From(approach.Side), 10) + " " +
+        texts.FormatUnsigned(along, 10) + " " + texts.FormatUnsigned(value, 10)
+}
+
+// Where files pasted from a screen land, and whose they become.
+struct receivedDir {
+    dir String
+    owner core.CarryOwner
+}
+
+fn receivedPlace(owner u64) own receivedDir {
+    const fallback = own receivedDir {
+        dir = core.PathIn(temporaryDir(), "sinty-nearby")
+        owner = core.NoCarryOwner()
+    }
+    if owner == 0 return fallback
+    const found = users.LookupId(texts.FormatUnsigned(owner, 10)) else {
+        return fallback
+    }
+    var group i64 = 0
+    match users.Atoi(found.Gid) {
+        Ok(number): {
+            group = number
+        }
+        Err(reason): {}
+    }
+    const user = i64.From(owner) else {
+        return fallback
+    }
+    var place = core.PathIn(found.HomeDir, ".cache")
+    place = core.PathIn(place, "sinty-nearby")
+    own receivedDir {
+        dir = core.PathIn(place, "received")
+        owner = core.CarryOwner { User = user Group = group Set = true }
+    }
+}
+
+fn temporaryDir() String {
+    const found = env.Get("TMPDIR") else {
+        return "/tmp"
+    }
+    match found {
+        Some(value): {
+            if value == "" return "/tmp"
+            text.Copy(value)
+        }
+        None: "/tmp"
+    }
+}

@@ -233,7 +233,7 @@ struct PasteLink {
     fn clearReceived(&self) void {
         var index = 0
         while index < self.received.Len() {
-            // Go's pasteboard does not look at what RemoveAll returns either.
+            // A file left behind is removed with the next paste.
             discard fs.RemoveTree(self.received.At(index), 1048576, 64)
             index += 1
         }

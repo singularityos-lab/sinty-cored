@@ -1,0 +1,169 @@
+package sinty.cored
+
+import busservice
+import dbus
+import sinty.core
+import sintysystem
+import std.text
+
+fn keyCall(member String) own dbus.Message {
+    dbus.NewMethodCall("dev.sinty.Key1", "/dev/sinty/Key1", "dev.sinty.Key1", member)
+}
+
+fn powerCall(member String) own dbus.Message {
+    dbus.NewMethodCall("dev.sinty.Power1", "/dev/sinty/Power1", "dev.sinty.Power1", member)
+}
+
+fn called(&bus busservice.Bus, $call own dbus.Message) Result<own dbus.Message, String> {
+    const reply = bus.Call($call) else error {
+        return .Err(busservice.Describe(error))
+    }
+    if reply.IsFailure() return .Err(busservice.ErrorText(reply))
+    .Ok(reply)
+}
+
+fn withTexts(&call dbus.Message, first String, second String, third String) bool {
+    const created = dbus.NewEncoder()
+    var body = match created {
+        Some(encoder): encoder
+        None: {
+            return false
+        }
+    }
+    var signature = "ss"
+    body.String(first)
+    body.String(second)
+    if third != "" {
+        body.String(third)
+        signature = "sss"
+    }
+    call.SetArguments(signature, $body)
+}
+
+// Reads the screens the Key service trusts.
+fn trustedScreens(&bus busservice.Bus) Result<own core.CoreScreens, String> {
+    const reply = called(&bus, keyCall("Devices")) else reason {
+        return .Err(reason)
+    }
+    if reply.Signature != "a(sssxx)" return .Err("dbus.Store: type mismatch")
+    const opened = reply.Arguments()
+    var reader = match opened {
+        Some(decoder): decoder
+        None: {
+            return .Err("dbus.Store: type mismatch")
+        }
+    }
+    var screens = core.NoCoreScreens()
+    const end = reader.BeginArray(8)
+    while reader.More(end) {
+        reader.Align(8)
+        const kind = reader.String()
+        const id = reader.String()
+        const name = reader.String()
+        // The times the Key service keeps are not shown by the Core.
+        discard reader.Int64()
+        // The times the Key service keeps are not shown by the Core.
+        discard reader.Int64()
+        if kind == core.KindScreen() {
+            screens.Trust(id, name)
+        }
+    }
+    .Ok(screens)
+}
+
+fn trustScreen(&bus busservice.Bus, id String, name String) Result<void, String> {
+    var call = keyCall("Trust")
+    if !withTexts(&call, core.KindScreen(), id, name) return .Err("out of memory")
+    const reply = called(&bus, $call) else reason {
+        return .Err(reason)
+    }
+    .Ok
+}
+
+fn revokeScreen(&bus busservice.Bus, id String) Result<void, String> {
+    var call = keyCall("Revoke")
+    if !withTexts(&call, core.KindScreen(), id, "") return .Err("out of memory")
+    const reply = called(&bus, $call) else reason {
+        return .Err(reason)
+    }
+    .Ok
+}
+
+fn setPower(
+    &bus busservice.Bus,
+    member String,
+    signature String,
+    flag bool,
+    value String
+) Result<void, String> {
+    var call = powerCall(member)
+    const created = dbus.NewEncoder()
+    var body = match created {
+        Some(encoder): encoder
+        None: {
+            return .Err("out of memory")
+        }
+    }
+    if signature == "b" {
+        body.Bool(flag)
+    }
+    if signature == "s" {
+        body.String(value)
+    }
+    if !call.SetArguments(signature, $body) return .Err("out of memory")
+    const reply = called(&bus, $call) else reason {
+        return .Err(reason)
+    }
+    .Ok
+}
+
+fn setTerminal(&bus busservice.Bus, form String) Result<void, String> {
+    setPower(&bus, "SetTerminal", "s", false, form)
+}
+
+fn setStreaming(&bus busservice.Bus, on bool) Result<void, String> {
+    setPower(&bus, "SetStreaming", "b", on, "")
+}
+
+fn setEncoder(&bus busservice.Bus, device String) Result<void, String> {
+    setPower(&bus, "SetEncoder", "s", false, device)
+}
+
+// Reads the form the power service says the Core has, nothing when it
+// cannot be read.
+fn powerForm(&bus busservice.Bus) String {
+    var call = dbus.NewMethodCall(
+        "dev.sinty.Power1",
+        "/dev/sinty/Power1",
+        "org.freedesktop.DBus.Properties",
+        "Get"
+    )
+    if !withTexts(&call, "dev.sinty.Power1", "Form", "") return ""
+    const reply = called(&bus, $call) else {
+        return ""
+    }
+    if reply.Signature != "v" return ""
+    const opened = reply.Arguments()
+    var reader = match opened {
+        Some(decoder): decoder
+        None: {
+            return ""
+        }
+    }
+    if reader.Signature() != "s" return ""
+    text.Copy(reader.String())
+}
+
+// Tells whether screens can reach the Core on the network it is on: a
+// network not marked public, with an address on it.
+fn onLAN() bool {
+    match sintysystem.ReadNetworkKind(sintysystem.NetworkDir()) {
+        Some(kind): {
+            if !sintysystem.PrivateNetwork(kind) && sintysystem.NetworkKindName(kind) == "public" {
+                return false
+            }
+        }
+        None: {}
+    }
+    core.OnLAN(core.SystemInterfaces())
+}

@@ -55,7 +55,7 @@ fn CarryAsk(id u32, uri String) Result<own bytes.Bytes, String> {
     .Ok(finished)
 }
 
-// Turns a file address into a local path, as Go reads it with url.Parse:
+// Turns a file address into a local path:
 // only `file:` addresses with no host or `localhost` and an absolute
 // path are local.
 fn CarryLocalPath(uri String) Option<String> {
@@ -140,7 +140,7 @@ fn localOf(escaped String) Option<String> {
     .Some(texts.CleanPath(path))
 }
 
-// Writes a local path as a file address, as Go writes url.URL.
+// Writes a local path as a file address, escaped as RFC 3986 asks.
 fn CarryFileURI(path String) String {
     if path == "" return "file:"
     "file://" + texts.EscapeURLPath(path)
@@ -543,7 +543,7 @@ struct CarryOwner {
 
     fn apply(self, path String) void {
         if !self.Set return
-        // Go's fetcher does not look at what Lchown returns either.
+        // A file the user cannot own stays readable as it is.
         discard linux.ChangeLinkOwner(path, self.User, self.Group)
     }
 }
@@ -900,7 +900,7 @@ fn writeEntry(
         }
     }
     linux.CloseDescriptor(descriptor)
-    // Go's unpack does not look at what Chtimes returns either.
+    // A file whose times cannot be set keeps the time it was written.
     discard root.SetTimes(name, header.ModifiedSeconds, header.ModifiedNanoseconds)
     .Ok
 }

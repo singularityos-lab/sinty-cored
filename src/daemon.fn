@@ -1,0 +1,651 @@
+package sinty.cored
+
+import busservice
+import dbus
+import linux
+import sinty.core
+import sintysystem
+import std.bytes
+import std.collections
+import std.text
+import texts
+
+fn listenerToken() u64 {
+    16
+}
+
+fn discoveryToken() u64 {
+    17
+}
+
+fn directToken() u64 {
+    18
+}
+
+// Connections that have not said what they are yet read under this kind,
+// helpers under the next, with the descriptor below it.
+fn waitingKind() u64 {
+    1
+}
+
+fn peerKind() u64 {
+    2
+}
+
+// Holds how many bytes of a new connection are read before it is told
+// apart.
+fn greetingBuffer() u64 {
+    4096
+}
+
+fn pairWindow() u64 {
+    120000
+}
+
+fn greeting() u64 {
+    10000
+}
+
+fn propertiesInterface() String {
+    "org.freedesktop.DBus.Properties"
+}
+
+fn introspectableInterface() String {
+    "org.freedesktop.DBus.Introspectable"
+}
+
+fn errorName(name String) String {
+    core.CoreInterface() + ".Error." + name
+}
+
+// What the daemon is started with.
+struct daemonConfig {
+    name String
+    port u64
+    state String
+    diskSize u64
+    runtime String
+    ble bool
+    codecs texts.List
+}
+
+// A connection that has not sent its first five bytes yet.
+struct waitingConnection {
+    descriptor i32
+    remote String
+    deadline u64
+    head String
+}
+
+// The Core service: the bus, the screen port, and the helpers serving
+// each connected screen.
+struct Daemon {
+    bus own busservice.Bus
+    store own core.Store
+    identity own core.Identity
+    kept String
+    config daemonConfig
+    desktop core.DesktopPlace
+    gadget core.Gadget
+    hasUsb bool
+    usbMode String
+    form String
+    route String
+    direct String
+    phone String
+    pairing bool
+    pairUntil u64
+    pairingScreen String
+    screens own core.CoreScreens
+    listener i32
+    discovery i32
+    waiting own collections.Queue<waitingConnection>
+    peers own collections.Queue<own peer>
+    p2p core.P2PControl
+    group core.P2PGroup
+    hasGroup bool
+    starting Option<own core.P2PStart>
+    parked own collections.Queue<own dbus.Message>
+    stopping Option<own core.P2PStop>
+    peripheral own core.Peripheral
+    bluetooth bool
+    bluetoothExported bool
+    bluetoothSerial u32
+
+    fn identityText(self) String {
+        self.identity.ID()
+    }
+
+    fn publicKey(self) String {
+        match bytes.EncodeBase64(self.identity.Public) {
+            Ok(found): found
+            Err(reason): ""
+        }
+    }
+
+    fn encoderKind(self) String {
+        if self.config.codecs.Len() > 0 return "hardware"
+        "software"
+    }
+
+    fn exports(self) busservice.Exports {
+        var table = busservice.NoExports()
+        table.Add(core.CoreObjectPath(), core.CoreInterface(), methodTable())
+        table.Add(core.CoreObjectPath(), propertiesInterface(), "Get:ss GetAll:s Set:ssv")
+        table.Add(core.CoreObjectPath(), introspectableInterface(), "Introspect:")
+        if self.bluetoothExported {
+            core.AddBleExports(&table)
+        }
+        table
+    }
+
+    fn screensShape(self) busservice.Shape {
+        var shape = busservice.NewShape("a(ssb)")
+        var listed = self.screens.Listed()
+        shape.Count(listed.Len())
+        while listed.Len() > 0 {
+            match listed.Dequeue() {
+                Some(screen): {
+                    shape.Text(screen.ID)
+                    shape.Text(screen.Name)
+                    shape.Flag(screen.Connected)
+                }
+                None: {}
+            }
+        }
+        shape
+    }
+
+    fn propertyValues(self) busservice.Values {
+        var values = busservice.NoValues()
+        values.Text("Name", self.config.name)
+        values.Text("ID", self.identityText())
+        values.Text("PublicKey", self.publicKey())
+        values.Text("Identity", self.kept)
+        values.Shaped("Screens", self.screensShape())
+        values.Flag("Pairing", self.pairing)
+        values.Text("PairingScreen", self.pairingScreen)
+        values.Text("Route", self.route)
+        values.Text("Direct", self.direct)
+        values.Text("Phone", self.phone)
+        values.Text("UsbMode", self.usbMode)
+        values.Text("Encoder", self.encoderKind())
+        values.Text("Form", self.form)
+        var port = busservice.NewShape("i")
+        port.Number(portNumber(self.config.port))
+        values.Shaped("Port", port)
+        values
+    }
+
+    // Tells the bus a property changed, even when the value is the
+    // same.
+    fn changed(&self, name String) void {
+        const all = self.propertyValues()
+        const signal = busservice.ChangedSignal(
+            core.CoreObjectPath(),
+            core.CoreInterface(),
+            all.Only(name)
+        )
+        self.bus.Announce($signal)
+    }
+
+    fn announce(&self, name String, value busservice.Shape) void {
+        const signal = busservice.ShapedSignal(
+            core.CoreObjectPath(),
+            core.CoreInterface(),
+            name,
+            value
+        )
+        self.bus.Announce($signal)
+    }
+
+    // Starts serving: the object, the name, the screen port, discovery,
+    // the revocations of the Key service.
+    fn start(&self) Result<void, String> {
+        self.form = powerForm(&self.bus)
+        self.startBluetooth()
+        self.refreshScreens()
+        var names = texts.NewList()
+        names.Append(core.CoreBusName())
+        match self.bus.Own(names) {
+            Ok: {}
+            Err(reason): {
+                return .Err("cannot own " + core.CoreBusName() + ": " + reason)
+            }
+        }
+        // Without the match the screens of a revoked device stay until
+        // they leave on their own.
+        discard self.bus.Subscribe(
+            "type='signal',interface='dev.sinty.Key1',member='Revoked'"
+        )
+        const where = ":" + texts.FormatUnsigned(self.config.port, 10)
+        const listening = linux.ListenInternet(where) else error {
+            return .Err("listen tcp " + where + ": " + linux.Describe(error))
+        }
+        self.listener = listening
+        if !self.bus.Watch(listening, listenerToken()) {
+            return .Err("cannot watch the screen port")
+        }
+        const port = ":" + texts.FormatUnsigned(core.DiscoveryPort(), 10)
+        match linux.BindInternet(port) {
+            Ok(descriptor): {
+                self.discovery = descriptor
+                // Without the watch, screens must be given the address.
+                discard self.bus.Watch(descriptor, discoveryToken())
+            }
+            Err(error): {
+                note(
+                    "screens must be given the address, discovery is off: listen udp " +
+                    port + ": bind: " + linux.Describe(error)
+                )
+            }
+        }
+        .Ok
+    }
+
+    // Answers calls and serves screens until asked to end.
+    fn serve(&self) void {
+        while true {
+            const wake = self.bus.Idle(self.nextWake())
+            if wake.Ended {
+                self.stopAll()
+                self.stopBluetooth()
+                return
+            }
+            if wake.Arrived {
+                match self.bus.Next() {
+                    Ok(message): self.message(message)
+                    Err(error): {
+                        note("bus: " + busservice.Describe(error))
+                        return
+                    }
+                }
+            }
+            if wake.Token != 0 {
+                self.woken(wake.Token)
+            }
+            self.due()
+        }
+    }
+
+    fn nextWake(&self) i64 {
+        const now = nowMilliseconds()
+        var soonest u64 = 0
+        if self.pairing {
+            soonest = self.pairUntil
+        }
+        var count = self.waiting.Len()
+        while count > 0 {
+            count -= 1
+            match self.waiting.Dequeue() {
+                Some(entry): {
+                    if soonest == 0 || entry.deadline < soonest {
+                        soonest = entry.deadline
+                    }
+                    self.waiting.Enqueue($entry)
+                }
+                None: {}
+            }
+        }
+        const starting = self.startDeadline()
+        if starting != 0 && (soonest == 0 || starting < soonest) {
+            soonest = starting
+        }
+        const stopping = self.stopDeadline()
+        if stopping != 0 && (soonest == 0 || stopping < soonest) {
+            soonest = stopping
+        }
+        if soonest == 0 return 0 - 1
+        if soonest <= now return 0
+        const left = i64.From(soonest - now) else {
+            return 1000
+        }
+        left
+    }
+
+    fn message(&self, message dbus.Message) void {
+        if message.IsCall() {
+            self.route(message)
+            return
+        }
+        if message.IsSignal() {
+            self.signal(message)
+            return
+        }
+        self.bluetoothReply(message)
+    }
+
+    fn signal(&self, message dbus.Message) void {
+        if message.Interface != "dev.sinty.Key1" || message.Member != "Revoked" return
+        if message.Signature != "ss" return
+        const opened = message.Arguments()
+        var reader = match opened {
+            Some(decoder): decoder
+            None: {
+                return
+            }
+        }
+        const kind = reader.String()
+        const id = reader.String()
+        if kind == core.KindScreen() {
+            self.DropScreen(id)
+        }
+    }
+
+    fn woken(&self, token u64) void {
+        if token == listenerToken() {
+            self.accept()
+            return
+        }
+        if token == discoveryToken() {
+            self.answerProbe()
+            return
+        }
+        if token == directToken() {
+            self.directReadable()
+            return
+        }
+        const descriptor = i32.From(token % 65536) else {
+            return
+        }
+        if token / 65536 == waitingKind() {
+            self.greeted(descriptor)
+            return
+        }
+        if token / 65536 == peerKind() {
+            self.peerReadable(descriptor)
+        }
+    }
+
+    fn due(&self) void {
+        const now = nowMilliseconds()
+        if self.pairing && now >= self.pairUntil {
+            self.closePairing()
+        }
+        var count = self.waiting.Len()
+        while count > 0 {
+            count -= 1
+            match self.waiting.Dequeue() {
+                Some(entry): {
+                    if now < entry.deadline {
+                        self.waiting.Enqueue($entry)
+                        continue
+                    }
+                    self.bus.Forget(entry.descriptor)
+                    linux.CloseDescriptor(entry.descriptor)
+                }
+                None: {}
+            }
+        }
+        self.directDue()
+    }
+
+    // Takes a connection from a screen; one reaching the Core on a
+    // network it does not serve is closed at once.
+    fn accept(&self) void {
+        const taken = linux.Accept(self.listener) else {
+            return
+        }
+        const local = linux.LocalAddress(taken.Descriptor) else {
+            linux.CloseDescriptor(taken.Descriptor)
+            return
+        }
+        if !sintysystem.AdmitLocal(sintysystem.NetworkDir(), local) {
+            linux.CloseDescriptor(taken.Descriptor)
+            return
+        }
+        const remote = match linux.RemoteAddress(taken.Descriptor) {
+            Ok(found): found
+            Err(error): ""
+        }
+        const token = waitingKind() * 65536 + descriptorToken(taken.Descriptor)
+        if !self.bus.Watch(taken.Descriptor, token) {
+            linux.CloseDescriptor(taken.Descriptor)
+            return
+        }
+        self.waiting.Enqueue(waitingConnection {
+            descriptor = taken.Descriptor
+            remote = text.Copy(remote)
+            deadline = nowMilliseconds() + greeting()
+            head = ""
+        })
+    }
+
+    // Reads the first five bytes of a connection and hands it, with
+    // them, to a helper for a pairing or a session.
+    fn greeted(&self, descriptor i32) void {
+        var count = self.waiting.Len()
+        while count > 0 {
+            count -= 1
+            match self.waiting.Dequeue() {
+                Some(found): {
+                    var entry = found
+                    if entry.descriptor != descriptor {
+                        self.waiting.Enqueue($entry)
+                        continue
+                    }
+                    const have = text.ByteLen(entry.head) / 2
+                    // Like a buffered reader, takes what already arrived, so
+                    // closing a refused connection does not reset it.
+                    const chunk = linux.ReadSome(descriptor, greetingBuffer() - have) else {
+                        self.dropWaiting(descriptor)
+                        return
+                    }
+                    if byteCount(chunk) == 0 {
+                        self.dropWaiting(descriptor)
+                        return
+                    }
+                    entry.head += core.HexBytes(chunk)
+                    if text.ByteLen(entry.head) < 10 {
+                        self.waiting.Enqueue($entry)
+                        return
+                    }
+                    self.bus.Forget(descriptor)
+                    const head = core.UnhexBytes(entry.head)
+                    const fifth = head.At(4) else {
+                        linux.CloseDescriptor(descriptor)
+                        return
+                    }
+                    const kind = core.ConnectionKind(fifth)
+                    if kind == 1 {
+                        self.startPair(descriptor, entry.head)
+                        return
+                    }
+                    if kind == 2 {
+                        self.startSession(descriptor, entry.head)
+                        return
+                    }
+                    linux.CloseDescriptor(descriptor)
+                    return
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn dropWaiting(&self, descriptor i32) void {
+        self.bus.Forget(descriptor)
+        linux.CloseDescriptor(descriptor)
+    }
+
+    // Answers a screen looking for Cores on the network.
+    fn answerProbe(&self) void {
+        const received = linux.ReceiveFrom(self.discovery, 64) else {
+            return
+        }
+        const probe = match received.Data.Text() {
+            Ok(found): text.Copy(found)
+            Err(error): ""
+        }
+        if probe != core.DiscoveryProbe() || received.From == "" return
+        if !sintysystem.AdmitPeer(sintysystem.NetworkDir(), received.From) return
+        const reply = core.DiscoveryReply(self.config.name, self.identityText(), self.config.port)
+        // A screen that is gone cannot be answered.
+        discard linux.SendTo(self.discovery, received.From, reply)
+    }
+
+    // Reads the screens the Key service trusts and tells who is shown.
+    fn refreshScreens(&self) void {
+        var screens = core.NoCoreScreens()
+        match trustedScreens(&self.bus) {
+            Ok(found): {
+                screens = found
+            }
+            Err(reason): {
+                note("screens not read: " + reason)
+            }
+        }
+        var showing u64 = 0
+        var count = self.peers.Len()
+        while count > 0 {
+            count -= 1
+            match self.peers.Dequeue() {
+                Some(running): {
+                    if running.session && running.screen != "" {
+                        screens.Show(running.screen)
+                        showing += 1
+                    }
+                    self.peers.Enqueue($running)
+                }
+                None: {}
+            }
+        }
+        self.screens = screens
+        self.changed("Screens")
+        self.presence(showing)
+    }
+
+    fn presence(&self, showing u64) void {
+        const message = core.PresenceMessage(self.identityText(), self.config.name, showing)
+        self.bluetoothPresence(message)
+    }
+
+    // Ends the session of a screen, if it shows the desktop.
+    fn DropScreen(&self, id String) void {
+        var count = self.peers.Len()
+        while count > 0 {
+            count -= 1
+            match self.peers.Dequeue() {
+                Some(found): {
+                    var running = found
+                    if running.session && running.screen == id {
+                        running.tell("stop")
+                    }
+                    self.peers.Enqueue($running)
+                }
+                None: {}
+            }
+        }
+        self.refreshScreens()
+    }
+
+    fn closePairing(&self) void {
+        if !self.pairing return
+        self.pairing = false
+        var count = self.peers.Len()
+        while count > 0 {
+            count -= 1
+            match self.peers.Dequeue() {
+                Some(found): {
+                    var running = found
+                    if !running.session {
+                        running.tell("cancel")
+                    }
+                    self.peers.Enqueue($running)
+                }
+                None: {}
+            }
+        }
+        self.changed("Pairing")
+        self.pairingScreen = ""
+        self.changed("PairingScreen")
+        self.stopDirect()
+    }
+
+    fn stopAll(&self) void {
+        while self.peers.Len() > 0 {
+            match self.peers.Dequeue() {
+                Some(found): {
+                    var running = found
+                    running.tell("stop")
+                    running.close()
+                }
+                None: {}
+            }
+        }
+    }
+}
+
+fn descriptorToken(descriptor i32) u64 {
+    const token = u64.From(descriptor) else {
+        return 0
+    }
+    token
+}
+
+fn nowMilliseconds() u64 {
+    linux.MonotonicMicroseconds() / 1000
+}
+
+fn millisecondsOf(microseconds i64) u64 {
+    const positive = u64.From(microseconds) else {
+        return 0
+    }
+    positive / 1000
+}
+
+fn portNumber(port u64) i64 {
+    const number = i64.From(port) else {
+        return 0
+    }
+    number
+}
+
+fn newDaemon(
+    $bus own busservice.Bus,
+    $store own core.Store,
+    $made own loaded,
+    $config daemonConfig
+) own Daemon {
+    var place = core.SystemDesktopPlace()
+    place.RunDir = text.Copy(config.runtime)
+    const gadget = core.NewGadget()
+    const peripheral = core.NewPeripheral(config.name)
+    const hasUsb = match gadget.Port() {
+        Ok(found): true
+        Err(reason): false
+    }
+    own Daemon {
+        bus = bus
+        store = store
+        identity = made.identity.Copy()
+        kept = text.Copy(made.kept)
+        config = config
+        desktop = place
+        gadget = gadget
+        hasUsb = hasUsb
+        usbMode = "off"
+        form = ""
+        route = "none"
+        direct = ""
+        phone = ""
+        pairing = false
+        pairUntil = 0
+        pairingScreen = ""
+        screens = core.NoCoreScreens()
+        listener = 0 - 1
+        discovery = 0 - 1
+        waiting = collections.NewQueue<waitingConnection>()
+        peers = collections.NewQueue<own peer>()
+        p2p = core.NewP2PControl()
+        group = core.P2PGroup { Interface = "" SSID = "" Passphrase = "" Frequency = "" }
+        hasGroup = false
+        starting = .None
+        parked = collections.NewQueue<own dbus.Message>()
+        stopping = .None
+        peripheral = peripheral
+        bluetooth = false
+        bluetoothExported = false
+        bluetoothSerial = 0
+    }
+}

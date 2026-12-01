@@ -1,0 +1,127 @@
+package sinty.core
+
+import reals
+import std.bytes
+import std.text
+import texts
+
+// Writes bytes as lower case hexadecimal, so they fit in one word of a
+// line.
+fn HexBytes(data bytes.Bytes) String {
+    const size = lengthOf(data)
+    const sized = bytes.NewBuilder(size * 2 + 1) else {
+        return ""
+    }
+    var built = sized
+    var index u64 = 0
+    while index < size {
+        const value = data.At(index) else {
+            return ""
+        }
+        // A builder sized for the whole text never runs out of room.
+        discard built.WriteByte(hexCode(value / 16))
+        // A builder sized for the whole text never runs out of room.
+        discard built.WriteByte(hexCode(value % 16))
+        index += 1
+    }
+    const finished = built.Finish() else {
+        return ""
+    }
+    match finished.Text() {
+        Ok(found): text.Copy(found)
+        Err(error): ""
+    }
+}
+
+fn hexCode(digit u64) u64 {
+    if digit < 10 return 48 + digit
+    87 + digit
+}
+
+fn hexValue(code u64) u64 {
+    if code >= 48 && code <= 57 return code - 48
+    if code >= 97 && code <= 102 return code - 87
+    16
+}
+
+// Writes a text as hexadecimal; an empty text becomes `-`.
+fn HexOf(value String) String {
+    if value == "" return "-"
+    HexBytes(bytes.FromText(value))
+}
+
+// Reads bytes written by `HexBytes`; anything else reads as nothing.
+fn UnhexBytes(value String) own bytes.Bytes {
+    const size = text.ByteLen(value)
+    if size % 2 != 0 return bytes.FromText("")
+    const sized = bytes.NewBuilder(size / 2 + 1) else {
+        return bytes.FromText("")
+    }
+    var built = sized
+    var index u64 = 0
+    while index < size {
+        const high = hexValue(texts.ByteAt(value, index))
+        const low = hexValue(texts.ByteAt(value, index + 1))
+        if high > 15 || low > 15 return bytes.FromText("")
+        // A builder sized for the whole value never runs out of room.
+        discard built.WriteByte(high * 16 + low)
+        index += 2
+    }
+    const finished = built.Finish() else {
+        return bytes.FromText("")
+    }
+    finished
+}
+
+// Reads a text written by `HexOf`.
+fn UnhexText(value String) String {
+    if value == "-" return ""
+    const data = UnhexBytes(value)
+    match data.Text() {
+        Ok(found): text.Copy(found)
+        Err(error): texts.Lossy(data)
+    }
+}
+
+// Returns the bytes of a text.
+fn TextBytes(value String) own bytes.Bytes {
+    bytes.FromText(value)
+}
+
+// Returns a copy of bytes that owns them.
+fn CopiedBytes(data bytes.Bytes) own bytes.Bytes {
+    copiedBytes(data)
+}
+
+// Joins a directory and a name the way filepath.Join does.
+fn PathIn(directory String, name String) String {
+    pathIn(directory, name)
+}
+
+// Returns where along an edge and how close an approach of the given raw
+// values is, as `SplitApproaches` reads them.
+fn ApproachOf(side u32, along u64, value i64) Approach {
+    Approach {
+        Side = side
+        Position = reals.OfUnsigned(along) / 65535.0
+        Progress = reals.Clamped(reals.Of(value) / 1000.0, 0.0, 1.0)
+    }
+}
+
+// Returns where along an edge an approach is, as the raw value it was
+// read from.
+fn ApproachAlong(approach Approach) u64 {
+    const along = u64.From(reals.Whole(reals.Rounded(approach.Position * 65535.0))) else {
+        return 0
+    }
+    along
+}
+
+// Returns how close an approach is, as the raw value it was read from
+// once clamped.
+fn ApproachValue(approach Approach) u64 {
+    const value = u64.From(reals.Whole(reals.Rounded(approach.Progress * 1000.0))) else {
+        return 0
+    }
+    value
+}

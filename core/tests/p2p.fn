@@ -96,7 +96,7 @@ test "a group starts and stops" {
     linux.CloseDescriptor(server)
 }
 
-test "a refused or failed group is reported as the Go service does" {
+test "a refused or failed group is reported with its reason" {
     const dir = scratchDir("p2p-refused")
     const control = P2PControl { Dir = text.Copy(dir) }
     const server = linux.BindLocal(dir + "/p2p-dev-wlan0") else {

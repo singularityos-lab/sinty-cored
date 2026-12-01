@@ -48,7 +48,7 @@ enum PairError {
     Protocol
 }
 
-// Says in words why a pairing failed, as the Go original says it.
+// Says in words why a pairing failed.
 fn DescribePair(error PairError) String {
     match error {
         WrongCode: "the code does not match"

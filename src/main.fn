@@ -1,0 +1,237 @@
+package sinty.cored
+
+import busservice
+import flags
+import linux
+import sinty.core
+import sintysystem
+import std.env
+import std.fs
+import std.io
+import std.text
+import sysfiles
+import texts
+import v4l2
+
+fn note(message String) void {
+    // Nothing can be done about a standard error that is closed.
+    discard io.WriteStderrText("sinty-cored: " + message + "\n")
+}
+
+fn fatal(message String) i32 {
+    note(message)
+    1
+}
+
+// Names the variable that starts this program as the helper of one
+// connection of a screen.
+fn peerVariable() String {
+    "SINTY_CORED_PEER"
+}
+
+fn options() flags.Set {
+    var program = sysfiles.ProgramName()
+    if program == "" {
+        program = "sinty-cored"
+    }
+    var set = flags.NewSet(program)
+    set.String("state", "/var/lib/sinty-cored", "identity and Core disk")
+    set.String("name", "", "name shown on screens, the host name when empty")
+    set.Int("port", 7412, "TCP port for screens")
+    set.Bool("no-ble", false, "do not announce the Core over Bluetooth")
+    set.Int("disk-size", 34359738368, "size of the Core disk in bytes")
+    set.String(
+        "runtime",
+        "/run/user",
+        "directory holding the runtime directory of each user"
+    )
+    set.String(
+        "codecs",
+        "/dev",
+        "directory with the video codec devices, none when empty"
+    )
+    set.String(
+        "codec-helper",
+        v4l2.DefaultHelper(),
+        "helper that reaches codecs behind a vendor V4L2 library, none when empty"
+    )
+    set
+}
+
+// Finds the hardware encoders once, each written as a line the helper of
+// a session reads back.
+fn foundCodecs(dir String, helper String) texts.List {
+    var out = texts.NewList()
+    if dir == "" return out
+    var nodes = v4l2.ProxyNodes()
+    var found = v4l2.FindAll(dir, helper, &nodes, true)
+    while found.Len() > 0 {
+        match found.Dequeue() {
+            Some(codec): out.Append(codec.Text())
+            None: {}
+        }
+    }
+    out
+}
+
+// Returns the name of the computer: /etc/hostname, or the kernel's.
+fn hostname() String {
+    match fs.ReadTextSync("/etc/hostname", 65536) {
+        Ok(found): {
+            const trimmed = texts.TrimSpace(found)
+            if trimmed != "" return text.Copy(trimmed)
+        }
+        Err(error): {}
+    }
+    linux.HostName()
+}
+
+fn running(name String) bool {
+    const found = env.Get(name) else {
+        return false
+    }
+    match found {
+        None: false
+        Some(value): value != ""
+    }
+}
+
+// The identity the Core proves itself with, and how it is kept.
+struct loaded {
+    identity own core.Identity
+    kept String
+}
+
+// Loads the identity, waiting a little for a TPM that is slow to answer
+// and starting a new one when the seal is broken for good.
+fn loadIdentity(&store core.Store) Result<own loaded, String> {
+    if store.Reclaim() {
+        note("identity: the TPM opened the Core identity again")
+    }
+    var result = store.Load()
+    var attempt = 0
+    while attempt < 5 && brokenSeal(result) {
+        linux.Pause(2000)
+        result = store.Load()
+        attempt += 1
+    }
+    if brokenSeal(result) {
+        note(
+            "identity: " + describeLoad(result) +
+            ", starting with a new one until it is restored from a backup"
+        )
+        result = store.Recover()
+    }
+    const kept = result else error {
+        return .Err("identity: " + core.DescribeVault(error))
+    }
+    var how = core.IdentityFile()
+    if kept.Sealed {
+        how = core.IdentityTPM()
+    }
+    if store.Lost() {
+        how = core.IdentityReplaced()
+    }
+    .Ok(own loaded { identity = kept.Identity.Copy() kept = how })
+}
+
+fn brokenSeal(result Result<own core.Kept, core.VaultError>) bool {
+    match result {
+        Ok(kept): false
+        Err(error): core.SealIsBroken(error)
+    }
+}
+
+fn describeLoad(result Result<own core.Kept, core.VaultError>) String {
+    match result {
+        Ok(kept): ""
+        Err(error): core.DescribeVault(error)
+    }
+}
+
+// Connects to the system bus, trying again every second until it can.
+fn connect() own busservice.Bus {
+    var attempt = 0
+    while true {
+        match busservice.Dial(busservice.SystemSocket()) {
+            Ok(bus): {
+                return bus
+            }
+            Err(reason): {
+                if attempt % 10 == 0 {
+                    note("system bus not ready: " + reason)
+                }
+            }
+        }
+        attempt += 1
+        linux.Pause(1000)
+    }
+    panic("the bus never came")
+}
+
+fn main(arguments [String]) i32 {
+    var given = texts.NewList()
+    for value in arguments {
+        given.Append(text.Copy(value))
+    }
+    if running(peerVariable()) return runPeer()
+    var set = options()
+    const outcome = set.Parse(given)
+    if outcome.Help {
+        // Nothing can be done about a standard error that is closed.
+        discard io.WriteStderrText(set.Usage())
+        return 0
+    }
+    if outcome.Failure != "" {
+        // Nothing can be done about a standard error that is closed.
+        discard io.WriteStderrText(outcome.Failure + "\n" + set.Usage())
+        return 2
+    }
+    var name = set.Text("name")
+    if name == "" {
+        name = hostname()
+    }
+    const state = set.Text("state")
+    const tpmDir = core.PathIn(state, "tpm")
+    var store = core.NewStore(state, sintysystem.NewHelperTPM(tpmDir))
+    const made = loadIdentity(&store) else reason {
+        return fatal(reason)
+    }
+    var bus = connect()
+    if !bus.HoldTermination() return fatal("cannot hold the termination signals")
+    var port = core.ScreenPort()
+    const asked = set.Number("port")
+    if asked > 0 {
+        const fits = u64.From(asked) else {
+            return fatal("the port does not fit")
+        }
+        port = fits
+    }
+    var diskSize u64 = 0
+    const sized = set.Number("disk-size")
+    if sized > 0 {
+        const fits = u64.From(sized) else {
+            return fatal("the disk size does not fit")
+        }
+        diskSize = fits
+    }
+    var config = daemonConfig {
+        name = text.Copy(name)
+        port = port
+        state = text.Copy(state)
+        diskSize = diskSize
+        runtime = set.Text("runtime")
+        ble = !set.On("no-ble")
+        codecs = foundCodecs(set.Text("codecs"), set.Text("codec-helper"))
+    }
+    var daemon = newDaemon($bus, $store, $made, $config)
+    match daemon.start() {
+        Ok: {}
+        Err(reason): {
+            return fatal(reason)
+        }
+    }
+    note("serving " + core.CoreBusName() + " as " + texts.Quoted(name))
+    daemon.serve()
+    0
+}

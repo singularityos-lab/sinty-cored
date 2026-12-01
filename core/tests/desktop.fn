@@ -1,0 +1,106 @@
+package sinty.core
+
+import gofiles
+import linux
+import std.bytes
+import std.collections
+import std.fs
+import std.text
+import texts
+
+struct sharedBench {
+    root String
+    place DesktopPlace
+    socket String
+    listeners own collections.Queue<i32>
+
+    fn Listen(&self, path String) void {
+        const descriptor = linux.ListenLocal(path) else {
+            panic("listen " + path)
+        }
+        self.listeners.Enqueue(descriptor)
+    }
+
+    fn Close(&self) void {
+        while self.listeners.Len() > 0 {
+            match self.listeners.Dequeue() {
+                Some(descriptor): linux.CloseDescriptor(descriptor)
+                None: {}
+            }
+        }
+        // A tree that is already gone needs no more removing.
+        discard fs.RemoveTree(self.root, 64, 8)
+    }
+}
+
+fn sharedDesktop(pid u64) own sharedBench {
+    const root = gofiles.MakeTemporaryDirectory(envTemporary(), "w") else reason {
+        panic(reason)
+    }
+    const run = pathIn(root, "u")
+    const shared = pathIn(root, "s")
+    const home = pathIn(run, "me")
+    gofiles.MakeAll(home, 448) else reason {
+        panic(reason)
+    }
+    gofiles.MakeAll(shared, 448) else reason {
+        panic(reason)
+    }
+    const pidText = texts.FormatUnsigned(pid, 10) + "\n"
+    const pidFile = pathIn(home, "singularity-desktop-session.pid")
+    gofiles.WriteFileMode(pidFile, bytes.FromText(pidText), 420) else reason {
+        panic(reason)
+    }
+    var place = SystemDesktopPlace()
+    place.RunDir = text.Copy(run)
+    place.SharedDir = text.Copy(shared)
+    place.Skip = texts.NewList()
+    place.MinUID = 0
+    var bench = own sharedBench {
+        root = text.Copy(root)
+        place = place
+        socket = pathIn(shared, "wayland-0")
+        listeners = collections.NewQueue<i32>()
+    }
+    const socket = text.Copy(bench.socket)
+    bench.Listen(socket)
+    gofiles.WriteFileMode(socket + ".lock", bytes.FromText(""), 420) else reason {
+        panic(reason)
+    }
+    bench
+}
+
+test "a shared compositor belongs to the signed in person" {
+    var bench = sharedDesktop(u64.From(linux.Process()))
+    const found = match bench.place.Socket() {
+        Some(socket): socket
+        None: panic("no socket")
+    }
+    expect(found.Path == bench.socket && found.Owner == linux.User())
+    match bench.place.Owner() {
+        Some(owner): expect(owner == linux.User())
+        None: panic("no owner")
+    }
+    bench.Close()
+}
+
+test "an ended session leaves nobody signed in" {
+    var bench = sharedDesktop(1073741824)
+    match bench.place.Owner() {
+        Some(owner): panic("an owner after the session ended")
+        None: {}
+    }
+    bench.Close()
+}
+
+test "a personal compositor comes first" {
+    var bench = sharedDesktop(u64.From(linux.Process()))
+    const personal = pathIn(pathIn(bench.place.RunDir, "me"), "wayland-1")
+    bench.Listen(personal)
+    const found = match bench.place.Socket() {
+        Some(socket): socket
+        None: panic("no socket")
+    }
+    expect(found.Path == personal)
+    bench.Close()
+}

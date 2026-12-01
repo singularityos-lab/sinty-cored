@@ -25,7 +25,7 @@ struct windowBuffer {
 // pointer and the keys over it. Read what the compositor sends with
 // `Dispatch` whenever `Descriptor` is readable, then take the input
 // with `TakeInput`.
-struct WaylandWindow {
+struct WaylandWindow implements ScreenDisplay {
     link own wlLink
     shm u32
     compositor u32

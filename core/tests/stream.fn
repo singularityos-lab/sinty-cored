@@ -5,7 +5,7 @@ import std.collections
 import std.format
 import texts
 
-test "size and coded heads are the bytes the Go service writes" {
+test "size and coded heads are the recorded bytes" {
     expect(texts.Hex(SizeMessage(1920, 1080)) == "07800438")
     expect(texts.Hex(SizeMessage(0 - 5, 70000)) == "0000ffff")
     expect(texts.Hex(CodedHeader(875967048, 70000, 720)) == "34363248117002d0")
@@ -247,7 +247,7 @@ test "a hardware coder is used until it fails, then tiles take over for good" {
     }
 }
 
-test "the stopped notice reads as the Go service writes it" {
+test "the stopped notice reads as recorded" {
     const notice = StoppedNotice()
     expect(notice.Kind == 3 && texts.Lossy(notice.Data) == "stopped")
 }

@@ -40,7 +40,7 @@ enum SessionError {
     Protocol
 }
 
-// Says in words what went wrong, as the Go original says it.
+// Says in words what went wrong.
 fn DescribeSession(error SessionError) String {
     match error {
         Untrusted: "this screen is not paired with the Core"
@@ -465,7 +465,7 @@ struct ScreenOpening {
 
 // Starts opening a session from a screen to the Core whose public key it
 // paired with, asking for a keyboard layout and naming what it decodes.
-// A nil list of codecs is written as `null`, as Go writes it.
+// No list of codecs is written as `null`.
 fn NewScreenOpening(
     me Identity,
     core bytes.Bytes,

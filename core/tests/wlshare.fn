@@ -4,6 +4,7 @@ import linux
 import reals
 import std.bytes
 import std.collections
+import std.text
 
 fn edgeKindNumber(kind EdgeKind) u64 {
     match kind {
@@ -417,7 +418,8 @@ test "edge events and a window carried to the edge" {
     expect(nearly(crossed.X, half))
     bench.share.Release(edge, half)
     discard bench.Next(6)
-    const opened = OpenWindow(compositor.Socket, "drag me", "dev.sinty.DragTest", 400, 300) else reason {
+    const socket = text.Copy(compositor.Socket)
+    const opened = OpenWindow(socket, "drag me", "dev.sinty.DragTest", 400, 300) else reason {
         panic(reason)
     }
     bench.windows.Enqueue($opened)

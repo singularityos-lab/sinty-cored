@@ -35,7 +35,7 @@ enum VaultError {
     Failed(reason String)
 }
 
-// Says in words what went wrong, as the Go original says it.
+// Says in words what went wrong.
 fn DescribeVault(error VaultError) String {
     match error {
         SealBroken(detail): {
@@ -369,7 +369,7 @@ struct Contents {
     ScreenIDs texts.List
     // Lists their names, beside the ids.
     ScreenNames texts.List
-    // Tells that the screens were Go's nil map, written as null.
+    // Tells that the screens were written as null rather than a map.
     ScreensNull bool
     // Holds when the backup was made.
     Created gojson.Time
@@ -458,7 +458,7 @@ fn Backup(contents Contents) Result<own Backed, String> {
 }
 
 // Opens a backup with its recovery code, typed in any case and with or
-// without spaces and dashes. Only the first MiB is read, as Go reads it.
+// without spaces and dashes. Only the first MiB is read.
 fn Restore(given bytes.Bytes, code String) Result<own Contents, VaultError> {
     var data = copiedBytes(given)
     if lengthOf(data) > backupLimit() {

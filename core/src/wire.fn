@@ -16,7 +16,7 @@ enum WireError {
     Broken
 }
 
-// Says in words what went wrong, as the Go original says it.
+// Says in words what went wrong.
 fn DescribeWire(error WireError) String {
     match error {
         TooLarge: "message too large"

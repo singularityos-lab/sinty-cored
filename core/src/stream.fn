@@ -260,7 +260,7 @@ fn ApplyInput(&sink StreamSink, $events own collections.Queue<InputEvent>) void 
         }
     }
     // A sink that cannot flush loses this batch; the next one tries
-    // again, as the Go service does.
+    // again.
     discard sink.Flush()
 }
 

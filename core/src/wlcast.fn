@@ -41,7 +41,7 @@ struct toplevelHandle {
 // One window of the desktop cast on its own: its pixels captured, input
 // played on it and nowhere else. Captures run like those of
 // `WaylandDesktop`.
-struct WaylandCast {
+struct WaylandCast implements StreamSink {
     link own wlLink
     shm u32
     list u32

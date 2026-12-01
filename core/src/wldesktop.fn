@@ -62,7 +62,7 @@ fn pressedState(pressed bool) u32 {
 // `Dispatch` reads what the compositor sends whenever `Descriptor` is
 // readable, `Expire` ends it at `CaptureDeadline`, and `TakeCaptured`
 // returns how it went.
-struct WaylandDesktop {
+struct WaylandDesktop implements StreamSink {
     link own wlLink
     shm u32
     seat u32

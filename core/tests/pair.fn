@@ -146,7 +146,7 @@ test "a message out of turn is refused" {
     expect(shownStep(core.Receive(stray)) == "unexpected message")
 }
 
-test "a hello that is not JSON fails as Go fails" {
+test "a hello that is not JSON fails as a decode error" {
     var core = NewCorePairing(identity(), "Core")
     const broken = own Message { Kind = 1 Payload = bytes.FromText("{") }
     expect(shownStep(core.Receive(broken)) == "unexpected message")

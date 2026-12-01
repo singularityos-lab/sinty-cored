@@ -42,7 +42,7 @@ fn six(f texts.List) own collections.Queue<own bytes.Bytes> {
     )
 }
 
-test "commitments match Go's" {
+test "commitments match the recorded vectors" {
     const cases = vectors("commit")
     expect(cases.Len() == 3)
     var index = 0
@@ -53,7 +53,7 @@ test "commitments match Go's" {
     }
 }
 
-test "transcripts match Go's for pairing and sessions" {
+test "transcripts match the recorded vectors for pairing and sessions" {
     const cases = vectors("transcript")
     expect(cases.Len() == 3)
     var index = 0
@@ -65,7 +65,7 @@ test "transcripts match Go's for pairing and sessions" {
     }
 }
 
-test "the code and the confirmation key match Go's" {
+test "the code and the confirmation key match the recorded vectors" {
     const cases = vectors("derive")
     expect(cases.Len() == 3)
     var index = 0
@@ -82,7 +82,7 @@ test "the code and the confirmation key match Go's" {
     }
 }
 
-test "sealed session messages match Go's" {
+test "sealed session messages match the recorded vectors" {
     const cases = vectors("seal")
     expect(cases.Len() == 6)
     var index = 0
@@ -121,7 +121,7 @@ test "sealed session messages match Go's" {
     }
 }
 
-test "ids match Go's" {
+test "ids match the recorded vectors" {
     const cases = vectors("id")
     expect(cases.Len() == 3)
     var index = 0

@@ -1,0 +1,354 @@
+package sinty.cored
+
+import busservice
+import linux
+import sinty.core
+import std.text
+import texts
+
+// A helper serving one connection of a screen: a pairing, or a session
+// showing the desktop. It reads lines on its input and prints lines the
+// daemon acts on.
+struct peer {
+    process i32
+    input i32
+    output i32
+    pending String
+    session bool
+    screen String
+    screenName String
+    inputOnly bool
+    asked String
+    result String
+    encoder String
+
+    fn tell(&self, line String) void {
+        if self.input < 0 return
+        // A helper that ended is noticed when its output closes.
+        discard writeText(self.input, line + "\n")
+    }
+
+    fn close(&self) void {
+        if self.input >= 0 {
+            linux.CloseDescriptor(self.input)
+            self.input = 0 - 1
+        }
+        if self.output >= 0 {
+            linux.CloseDescriptor(self.output)
+            self.output = 0 - 1
+        }
+    }
+}
+
+fn numberIn(value String) u64 {
+    match texts.ParseUnsigned(value, 10, 64) {
+        Ok(found): found
+        Err(reason): 0
+    }
+}
+
+fn writeText(descriptor i32, line String) bool {
+    match linux.WriteAll(descriptor, core.TextBytes(line)) {
+        Ok: true
+        Err(error): false
+    }
+}
+
+methods Daemon {
+    fn pairBusy(&self) bool {
+        var busy = false
+        var count = self.peers.Len()
+        while count > 0 {
+            count -= 1
+            match self.peers.Dequeue() {
+                Some(running): {
+                    busy = busy || !running.session
+                    self.peers.Enqueue($running)
+                }
+                None: {}
+            }
+        }
+        busy
+    }
+
+    // Starts this program as the helper of a connection, hands it the
+    // socket as descriptor 3 and the request on its input.
+    fn launch(&self, descriptor i32, request String, session bool) void {
+        const input = linux.Pipe() else error {
+            linux.CloseDescriptor(descriptor)
+            return
+        }
+        const output = linux.Pipe() else error {
+            linux.CloseDescriptor(descriptor)
+            linux.CloseDescriptor(input.Reader)
+            linux.CloseDescriptor(input.Writer)
+            return
+        }
+        var program = linux.NewProgram("/proc/self/exe", "/proc/self/exe\0")
+        program.Environment = linux.Environment() + peerVariable() + "=1\0"
+        program.Input = input.Reader
+        program.Output = output.Writer
+        program.Error = 2
+        program.Passed = texts.FormatUnsigned(descriptorToken(descriptor), 10)
+        program.PassedNames = "screen"
+        const started = linux.Start(program)
+        linux.CloseDescriptor(input.Reader)
+        linux.CloseDescriptor(output.Writer)
+        linux.CloseDescriptor(descriptor)
+        const process = match started {
+            Ok(found): found
+            Err(error): {
+                note("helper not started: " + linux.Describe(error))
+                linux.CloseDescriptor(input.Writer)
+                linux.CloseDescriptor(output.Reader)
+                return
+            }
+        }
+        // A blocking read only slows the loop down; the helper is read
+        // whole either way.
+        discard linux.DoNotWait(output.Reader)
+        var running = own peer {
+            process = process
+            input = input.Writer
+            output = output.Reader
+            pending = ""
+            session = session
+            screen = ""
+            screenName = ""
+            inputOnly = false
+            asked = ""
+            result = "failed"
+            encoder = ""
+        }
+        running.tell(request)
+        if !self.bus.Watch(output.Reader, peerKind() * 65536 + descriptorToken(output.Reader)) {
+            running.tell("stop")
+        }
+        self.peers.Enqueue($running)
+    }
+
+    fn startPair(&self, descriptor i32, head String) void {
+        if !self.pairing || self.pairBusy() {
+            linux.CloseDescriptor(descriptor)
+            return
+        }
+        const request = "pair " + core.HexBytes(self.identity.Seed) + " " +
+            core.HexOf(self.config.name) + " " + texts.FormatUnsigned(pairWindow(), 10) + " " +
+            head
+        self.launch(descriptor, request, false)
+    }
+
+    fn startSession(&self, descriptor i32, head String) void {
+        const screens = trustedScreens(&self.bus) else {
+            linux.CloseDescriptor(descriptor)
+            return
+        }
+        var request = "session " + core.HexBytes(self.identity.Seed) + " " + head
+        match self.desktop.Socket() {
+            Some(found): {
+                request += " " + core.HexOf(found.Path) + " " +
+                    texts.FormatUnsigned(u64.From(found.Owner), 10)
+            }
+            None: {
+                request += " - 0"
+            }
+        }
+        var listed = screens.Listed()
+        while listed.Len() > 0 {
+            match listed.Dequeue() {
+                Some(screen): {
+                    request += "\nscreen " + screen.ID + " " + core.HexOf(screen.Name)
+                }
+                None: {}
+            }
+        }
+        var index = 0
+        while index < self.config.codecs.Len() {
+            request += "\ncodec " + self.config.codecs.At(index)
+            index += 1
+        }
+        self.launch(descriptor, request + "\nready", true)
+    }
+
+    // Reads what a helper printed and finishes it once it ended.
+    fn peerReadable(&self, descriptor i32) void {
+        var count = self.peers.Len()
+        while count > 0 {
+            count -= 1
+            match self.peers.Dequeue() {
+                Some(found): {
+                    var running = found
+                    if running.output != descriptor {
+                        self.peers.Enqueue($running)
+                        continue
+                    }
+                    if self.readPeer(&running) {
+                        self.peers.Enqueue($running)
+                        return
+                    }
+                    self.bus.Forget(descriptor)
+                    running.close()
+                    self.finished(running)
+                    return
+                }
+                None: {}
+            }
+        }
+    }
+
+    // Takes the lines a helper printed; tells whether it goes on.
+    fn readPeer(&self, &running peer) bool {
+        while true {
+            const chunk = linux.ReadSome(running.output, 65536) else error {
+                return linux.ErrorNumber(error) == 11
+            }
+            if byteCount(chunk) == 0 return false
+            running.pending += texts.Lossy(chunk)
+            while text.Contains(running.pending, "\n") {
+                const cut = texts.Cut(running.pending, "\n")
+                const line = text.Copy(cut.Before)
+                running.pending = text.Copy(cut.After)
+                self.peerLine(&running, line)
+            }
+        }
+        true
+    }
+
+    fn peerLine(&self, &running peer, line String) void {
+        const fields = texts.Fields(line)
+        if fields.Len() == 0 return
+        const word = fields.At(0)
+        if word == "request" && fields.Len() == 2 {
+            running.asked = core.UnhexText(fields.At(1))
+            self.pairingScreen = text.Copy(running.asked)
+            self.changed("PairingScreen")
+            self.announce("PairingRequest", textShape(running.asked))
+            return
+        }
+        if word == "paired" && fields.Len() == 3 {
+            const name = core.UnhexText(fields.At(2))
+            running.result = "paired"
+            match trustScreen(&self.bus, fields.At(1), name) {
+                Ok: {}
+                Err(reason): {
+                    note("screen " + name + " not remembered: " + reason)
+                    running.result = "failed"
+                }
+            }
+            return
+        }
+        if word == "result" && fields.Len() == 2 {
+            running.result = text.Copy(fields.At(1))
+            return
+        }
+        if word == "open" && fields.Len() == 4 {
+            self.opened(&running, fields.At(1), core.UnhexText(fields.At(2)), fields.At(3) == "1")
+            return
+        }
+        if word == "approach" && fields.Len() == 4 {
+            const side = numberIn(fields.At(1))
+            const edge = u32.From(side) else {
+                return
+            }
+            const value = i64.From(numberIn(fields.At(3))) else {
+                return
+            }
+            const approach = core.ApproachOf(edge, numberIn(fields.At(2)), value)
+            var shape = busservice.NewShape("ssdd")
+            shape.Text(running.screenName)
+            shape.Text(core.SideName(approach.Side))
+            shape.Real(approach.Position)
+            shape.Real(approach.Progress)
+            self.announce("Approach", shape)
+            return
+        }
+        if word == "encoder" && fields.Len() == 2 {
+            running.encoder = core.UnhexText(fields.At(1))
+            match setEncoder(&self.bus, running.encoder) {
+                Ok: {}
+                Err(reason): note("encoder not reported: " + reason)
+            }
+        }
+    }
+
+    // A session of a screen is up: an older one of the same screen ends.
+    fn opened(&self, &running peer, id String, name String, inputOnly bool) void {
+        var others u64 = 0
+        var count = self.peers.Len()
+        while count > 0 {
+            count -= 1
+            match self.peers.Dequeue() {
+                Some(found): {
+                    var other = found
+                    if other.session && other.screen != "" {
+                        others += 1
+                        if other.screen == id {
+                            other.tell("stop")
+                            other.screen = ""
+                            others -= 1
+                        }
+                    }
+                    self.peers.Enqueue($other)
+                }
+                None: {}
+            }
+        }
+        running.screen = text.Copy(id)
+        running.screenName = text.Copy(name)
+        running.inputOnly = inputOnly
+        if others == 0 && !inputOnly {
+            match setStreaming(&self.bus, true) {
+                Ok: {}
+                Err(reason): note("streaming state not set: " + reason)
+            }
+        }
+        self.refreshScreens()
+    }
+
+    fn finished(&self, running peer) void {
+        if !running.session {
+            self.pairingScreen = ""
+            self.changed("PairingScreen")
+            var shape = busservice.NewShape("ss")
+            shape.Text(running.asked)
+            shape.Text(running.result)
+            self.announce("PairingFinished", shape)
+            if running.result == "paired" {
+                self.closePairing()
+                self.refreshScreens()
+            }
+            return
+        }
+        if running.screen == "" return
+        if self.sessionCount() == 0 || !self.anyShowing() {
+            self.stopDirect()
+            match setStreaming(&self.bus, false) {
+                Ok: {}
+                Err(reason): note("streaming state not cleared: " + reason)
+            }
+            if self.config.codecs.Len() > 0 {
+                match setEncoder(&self.bus, "") {
+                    Ok: {}
+                    Err(reason): note("encoder not cleared: " + reason)
+                }
+            }
+        }
+        self.refreshScreens()
+    }
+
+    fn anyShowing(&self) bool {
+        var found = false
+        var count = self.peers.Len()
+        while count > 0 {
+            count -= 1
+            match self.peers.Dequeue() {
+                Some(running): {
+                    found = found || (running.session && running.screen != "")
+                    self.peers.Enqueue($running)
+                }
+                None: {}
+            }
+        }
+        found
+    }
+}

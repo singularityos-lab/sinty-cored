@@ -81,7 +81,7 @@ fn noFit() Fit {
 // A screen of 32-bit pixels: a framebuffer, a file standing for one, or
 // memory alone. Drawing goes to a surface and is copied to the screen
 // after each call.
-struct Display {
+struct Display implements ScreenDisplay {
     file Option<own linux.File>
     mapping Option<own linux.Mapping>
     surface own pixels.Surface
