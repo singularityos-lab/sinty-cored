@@ -4,8 +4,7 @@ import crypto
 import gofiles
 import gojson
 import linux
-import recoverycode
-import sintytpm
+import sintysystem
 import std.bytes
 import std.text
 import texts
@@ -157,7 +156,7 @@ fn wipe(path String) void {
     discard linux.RemovePath(path)
 }
 
-fn sealedDocument(sealed sintytpm.Sealed) own bytes.Bytes {
+fn sealedDocument(sealed sintysystem.Sealed) own bytes.Bytes {
     var writer = gojson.NewWriter()
     writer.Open()
     writer.Key("pub")
@@ -185,7 +184,7 @@ enum unsealed {
 struct Store {
     // Names the state directory.
     Dir String
-    tpm own sintytpm.TPM
+    tpm own sintysystem.TPM
     hasTPM bool
 
     fn plain(self) String {
@@ -218,7 +217,7 @@ struct Store {
         const seed = match opened {
             Ok(found): found
             Err(error): {
-                return .Err(.Broken(sintytpm.DescribeTPM(error)))
+                return .Err(.Broken(sintysystem.DescribeTPM(error)))
             }
         }
         if lengthOf(seed) != 32 return .Err(.Broken("<nil>"))
@@ -349,13 +348,13 @@ struct Kept {
 }
 
 // Keeps the identity in a directory, sealed by a TPM.
-fn NewStore(directory String, $tpm own sintytpm.TPM) own Store {
+fn NewStore(directory String, $tpm own sintysystem.TPM) own Store {
     own Store { Dir = text.Copy(directory) tpm = tpm hasTPM = true }
 }
 
 // Keeps the identity in a directory, in a file only.
 fn NewPlainStore(directory String) own Store {
-    const none = sintytpm.NewNoTPM()
+    const none = sintysystem.NewNoTPM()
     own Store { Dir = text.Copy(directory) tpm = none hasTPM = false }
 }
 
@@ -419,7 +418,7 @@ struct Backed {
 
 fn backupKey(code String, salt bytes.Bytes) Result<own bytes.Bytes, String> {
     const label = bytes.FromText("sinty-core backup v1")
-    const key = crypto.Hkdf(recoverycode.Normalize(code), salt, label, 32) else e {
+    const key = crypto.Hkdf(sintysystem.NormalizeRecoveryCode(code), salt, label, 32) else e {
         return .Err(crypto.Describe(e))
     }
     .Ok(key)
@@ -430,8 +429,8 @@ fn Backup(contents Contents) Result<own Backed, String> {
     if lengthOf(contents.Seed) != 32 {
         return .Err("an identity seed is 32 bytes")
     }
-    const code = recoverycode.New() else error {
-        return .Err(recoverycode.Describe(error))
+    const code = sintysystem.NewRecoveryCode() else error {
+        return .Err(sintysystem.DescribeRecoveryCode(error))
     }
     const head = crypto.Random(backupSaltSize() + 12) else error {
         return .Err(crypto.Describe(error))

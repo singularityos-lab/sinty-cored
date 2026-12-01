@@ -2,14 +2,14 @@ package sinty.core
 
 import gofiles
 import linux
-import sintytpm
+import sintysystem
 import std.bytes
 import std.env
 import std.fs
 import std.text
 import texts
 
-struct chipTPM implements sintytpm.TPM {
+struct chipTPM implements sintysystem.TPM {
     name String
     missing bool
     broken bool
@@ -57,15 +57,19 @@ struct chipTPM implements sintytpm.TPM {
         sum
     }
 
-    fn Fingerprint(&self) Result<String, sintytpm.TPMError> {
+    fn Fingerprint(&self) Result<String, sintysystem.TPMError> {
         .Ok(text.Copy(self.name))
     }
 
-    fn Seal(&self, key bytes.Bytes, pin String) Result<own sintytpm.Sealed, sintytpm.TPMError> {
+    fn Seal(
+        &self,
+        key bytes.Bytes,
+        pin String
+    ) Result<own sintysystem.Sealed, sintysystem.TPMError> {
         if self.missing return .Err(.Unavailable)
         if self.broken return .Err(.Failed("tcti init failed"))
         if pin != "" return .Err(.Failed("the Core seals without a PIN"))
-        .Ok(own sintytpm.Sealed { Public = self.check(key) Private = self.masked(key) })
+        .Ok(own sintysystem.Sealed { Public = self.check(key) Private = self.masked(key) })
     }
 
     fn Unseal(
@@ -73,7 +77,7 @@ struct chipTPM implements sintytpm.TPM {
         pin String,
         public bytes.Bytes,
         private bytes.Bytes
-    ) Result<own bytes.Bytes, sintytpm.TPMError> {
+    ) Result<own bytes.Bytes, sintysystem.TPMError> {
         if self.broken return .Err(.Failed("tcti init failed"))
         const key = self.masked(private)
         if texts.Hex(self.check(key)) != texts.Hex(public) {
@@ -82,19 +86,22 @@ struct chipTPM implements sintytpm.TPM {
         .Ok(key)
     }
 
-    fn NewCounter(&self) Result<u64, sintytpm.TPMError> {
+    fn NewCounter(&self) Result<u64, sintysystem.TPMError> {
         .Err(.Unavailable)
     }
 
-    fn Counter(&self, index u64) Result<u64, sintytpm.TPMError> {
+    fn Counter(&self, index u64) Result<u64, sintysystem.TPMError> {
         .Err(.Unavailable)
     }
 
-    fn Bump(&self, index u64) Result<u64, sintytpm.TPMError> {
+    fn Bump(&self, index u64) Result<u64, sintysystem.TPMError> {
         .Err(.Unavailable)
     }
 
-    fn NewSigningKey(&self, auth bytes.Bytes) Result<own sintytpm.SigningKey, sintytpm.TPMError> {
+    fn NewSigningKey(
+        &self,
+        auth bytes.Bytes
+    ) Result<own sintysystem.SigningKey, sintysystem.TPMError> {
         .Err(.Unavailable)
     }
 
@@ -104,7 +111,7 @@ struct chipTPM implements sintytpm.TPM {
         public bytes.Bytes,
         private bytes.Bytes,
         digest bytes.Bytes
-    ) Result<own bytes.Bytes, sintytpm.TPMError> {
+    ) Result<own bytes.Bytes, sintysystem.TPMError> {
         .Err(.Unavailable)
     }
 }
@@ -368,7 +375,7 @@ test "the sealed identity is written as Go writes it" {
     const two = texts.FromHex("04") else {
         panic("hex")
     }
-    const sealed = own sintytpm.Sealed { Public = one Private = two }
+    const sealed = own sintysystem.Sealed { Public = one Private = two }
     const written = texts.Lossy(sealedDocument(sealed))
     expect(written == "{\"pub\":\"AQID\",\"priv\":\"BA==\"}")
 }
