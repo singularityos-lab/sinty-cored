@@ -1,0 +1,157 @@
+package sinty.core
+
+import std.bytes
+import std.env
+import std.fs
+import std.text
+import texts
+
+fn grey(width u64, height u64) own bytes.Bytes {
+    const madeBuilder = bytes.NewBuilder(width * height * 4) else {
+        panic("builder")
+    }
+    var builder = madeBuilder
+    var index u64 = 0
+    while index < width * height * 4 {
+        builder.WriteByte(128) else {
+            panic("write")
+        }
+        index += 1
+    }
+    const data = builder.Finish() else {
+        panic("finish")
+    }
+    data
+}
+
+fn byteOf(data bytes.Bytes, offset u64) u64 {
+    const found = data.At(offset) else {
+        panic("outside")
+    }
+    found
+}
+
+fn comparedPath() String {
+    match env.Get("FB_COMPARE") {
+        Ok(found): match found {
+            Some(value): value
+            None: ""
+        }
+        Err(problem): ""
+    }
+}
+
+test "a picture is fitted with bars and text is drawn" {
+    var path = scratchDir("fb") + "/fb"
+    const compared = comparedPath()
+    if compared != "" {
+        path = compared
+    }
+    const madeDisplay = OpenSizedDisplay(path, 400, 400) else reason {
+        panic(reason)
+    }
+    var display = madeDisplay
+    display.Draw(grey(200, 100), 200, 100)
+    const fit = display.FitFor(200, 100)
+    expect(fit.X == 0 && fit.Y == 100 && fit.W == 400 && fit.H == 200)
+    const shown = display.Pixels()
+    expect(byteOf(shown, 50 * display.Stride) == 0)
+    expect(byteOf(shown, 150 * display.Stride) == 128)
+    expect(byteOf(shown, 350 * display.Stride) == 0)
+    display.Text("CODE 123", 200, 200, 2, 4294967295)
+    const onDisk = fs.ReadBytesSync(path, 1048576) else {
+        panic("cannot read the screen file")
+    }
+    expect(texts.Hex(onDisk) == texts.Hex(display.Pixels()))
+    display.Draw(grey(10, 10), 0, 10)
+    display.Close()
+    const madeCanvas = NewCanvas(4, 2) else reason {
+        panic(reason)
+    }
+    var canvas = madeCanvas
+    canvas.Fill(-1, 1, 3, 5, 16777215)
+    const lit = "ffffff00ffffff000000000000000000"
+    expect(texts.Hex(canvas.Pixels()) == "00000000000000000000000000000000" + lit)
+    match OpenSizedDisplay(path, 0, 10) {
+        Ok(found): panic("a screen of no size was opened")
+        Err(reason): expect(reason == "not a framebuffer")
+    }
+    match OpenDisplay(scratchDir("fb-none") + "/fb0") {
+        Ok(found): panic("a missing framebuffer was opened")
+        Err(reason): expect(text.StartsWith(reason, "open "))
+    }
+    match OpenDisplay(path) {
+        Ok(found): panic("a plain file was taken for a framebuffer")
+        Err(reason): expect(reason == "not a framebuffer")
+    }
+}
+
+test "the font has upper case letters for lower case ones and spaces for the rest" {
+    expect(glyphOf(97) == glyphOf(65) && glyphOf(48) == 267651728702)
+    expect(glyphOf(233) == glyphOf(32) && glyphOf(35) == 0)
+}
+
+test "the pointer follows a mouse and a touchscreen" {
+    var pointer = NewPointer(1000, 500)
+    pointer.SetFit(Fit { X = 0 Y = 0 W = 1000 H = 500 })
+    expect(pointer.Feed(0, 2, 0, 10000).Len() == 0)
+    expect(pointer.Feed(0, 2, 1, -10000).Len() == 0)
+    expect(pointer.Feed(0, 1, 272, 1).Len() == 0)
+    var mouse = pointer.Feed(0, 0, 0, 0)
+    expect(mouse.Len() == 2)
+    const motion = dequeued(mouse.Dequeue(), "no motion")
+    expect(isMotion(motion.Kind) && motion.X == 65535 && motion.Y == 0)
+    const click = dequeued(mouse.Dequeue(), "no click")
+    expect(isButton(click.Kind) && click.Code == 272 && click.Value == 1)
+    pointer.SetRange(1, 0, 0, 4095)
+    pointer.SetRange(1, 1, 0, 4095)
+    discard pointer.Feed(1, 3, 0, 0)
+    discard pointer.Feed(1, 3, 1, 4095)
+    discard pointer.Feed(1, 1, 330, 1)
+    discard pointer.Feed(1, 1, 30, 2)
+    var touch = pointer.Feed(1, 0, 0, 0)
+    expect(touch.Len() == 2)
+    const moved = dequeued(touch.Dequeue(), "no motion")
+    expect(moved.X == 0 && moved.Y == 65535)
+    const tapped = dequeued(touch.Dequeue(), "no tap")
+    expect(tapped.Code == 272)
+    discard pointer.Feed(0, 2, 8, 1)
+    var wheel = pointer.Feed(0, 0, 0, 0)
+    expect(wheel.Len() == 1)
+    const turned = dequeued(wheel.Dequeue(), "no wheel")
+    expect(isWheel(turned.Kind) && turned.Value == -1)
+    discard pointer.Feed(2, 3, 0, 100)
+    expect(pointer.Feed(2, 0, 0, 0).Len() == 0)
+    var inputs = OpenInputs(scratchDir("fb-inputs"), &pointer)
+    expect(inputs.Len() == 0)
+}
+
+fn isMotion(kind InputKind) bool {
+    match kind {
+        Motion: true
+        _: false
+    }
+}
+
+fn isButton(kind InputKind) bool {
+    match kind {
+        Button: true
+        _: false
+    }
+}
+
+fn isWheel(kind InputKind) bool {
+    match kind {
+        Wheel: true
+        _: false
+    }
+}
+
+fn dequeued(found Option<InputEvent>, missing String) InputEvent {
+    match found {
+        Some(event): event
+        None: {
+            panic(missing)
+        }
+    }
+}

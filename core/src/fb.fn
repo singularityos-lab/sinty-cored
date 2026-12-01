@@ -1,0 +1,713 @@
+package sinty.core
+
+import gofiles
+import linux
+import pixels
+import reals
+import std.bytes
+import std.collections
+import std.text
+import texts
+
+// Returns why a framebuffer cannot be used.
+fn DepthUnsupported() String {
+    "the display is not 32 bits per pixel"
+}
+
+fn fontCharacters() String {
+    " -.:0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+}
+
+fn fontColumns() String {
+    "00000000000808080808006060000000363600003e5149453e00427f400042615149462141454b31" +
+        "1814127f1027454545393c4a49493001710905033649494936064949291e7e1111117e7f49494936" +
+        "3e414141227f4141221c7f494949417f090909013e4149497a7f0808087f00417f41002040413f01" +
+        "7f081422417f404040407f020c027f7f0408107f3e4141413e7f090909063e4151215e7f09192946" +
+        "464949493101017f01013f4040403f1f2040201f3f4038403f631408146307087008076151494543"
+}
+
+fn hexDigit(code u64) u64 {
+    if code >= 97 return code - 87
+    code - 48
+}
+
+// Returns the five columns of the glyph of a character, the lowest bit
+// the top row; a space for a character the font lacks.
+fn glyphOf(code u64) u64 {
+    var wanted = code
+    if code >= 97 && code <= 122 {
+        wanted = code - 32
+    }
+    var position u64 = 0
+    const characters = fontCharacters()
+    while position < text.ByteLen(characters) {
+        if texts.ByteAt(characters, position) == wanted break
+        position += 1
+    }
+    if position == text.ByteLen(characters) {
+        position = 0
+    }
+    if code > 127 {
+        position = 0
+    }
+    const columns = fontColumns()
+    var out u64 = 0
+    var index u64 = 0
+    while index < 10 {
+        const digit = hexDigit(texts.ByteAt(columns, position * 10 + index))
+        out = out * 16 + digit
+        index += 1
+    }
+    out
+}
+
+// Where a picture is shown on a display: a rectangle that keeps its
+// proportions, centred, with bars on the sides that are left over.
+struct Fit {
+    // Holds the left edge.
+    X i64
+    // Holds the top edge.
+    Y i64
+    // Holds the width.
+    W i64
+    // Holds the height.
+    H i64
+}
+
+fn noFit() Fit {
+    Fit { X = 0 Y = 0 W = 0 H = 0 }
+}
+
+// A screen of 32-bit pixels: a framebuffer, a file standing for one, or
+// memory alone. Drawing goes to a surface and is copied to the screen
+// after each call.
+struct Display {
+    file Option<own linux.File>
+    mapping Option<own linux.Mapping>
+    surface own pixels.Surface
+    // Holds the width in pixels.
+    W i64
+    // Holds the height in pixels.
+    H i64
+    // Holds the bytes from one row to the next on the screen.
+    Stride u64
+
+    // Returns where a picture of a size is shown.
+    fn FitFor(self, width i64, height i64) Fit {
+        if width <= 0 || height <= 0 return noFit()
+        var fw = self.W
+        var fh = self.W * height / width
+        if fh > self.H {
+            fw = self.H * width / height
+            fh = self.H
+        }
+        Fit { X = (self.W - fw) / 2 Y = (self.H - fh) / 2 W = fw H = fh }
+    }
+
+    fn show(&self) void {
+        const taken = replace self.mapping with .None
+        const mapping = match taken {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        match self.surface.Strided(self.Stride) {
+            Ok(data): {
+                // A screen that refuses the copy keeps the last picture.
+                discard mapping.Write(0, data)
+            }
+            Err(error): {}
+        }
+        self.mapping = .Some(mapping)
+    }
+
+    // Clears the screen.
+    fn Clear(&self) void {
+        self.surface.Clear()
+        self.show()
+    }
+
+    // Shows a picture of four-byte pixels, fitted to the screen; a
+    // picture of no size or with too few pixels shows nothing.
+    fn Draw(&self, data bytes.Bytes, width u64, height u64) void {
+        const wide = match i64.From(width) {
+            Ok(found): found
+            Err(error): {
+                return
+            }
+        }
+        const high = match i64.From(height) {
+            Ok(found): found
+            Err(error): {
+                return
+            }
+        }
+        const fit = self.FitFor(wide, high)
+        if fit.W == 0 return
+        const area = pixels.Area {
+            X = narrowed(fit.X)
+            Y = narrowed(fit.Y)
+            Width = narrowed(fit.W)
+            Height = narrowed(fit.H)
+        }
+        const across = narrowed(wide)
+        const down = narrowed(high)
+        match self.surface.DrawFitted(data, across, down, area) {
+            Ok: self.show()
+            Err(error): {}
+        }
+    }
+
+    // Fills a rectangle, cut to the screen, with a colour.
+    fn Fill(&self, x i64, y i64, width i64, height i64, color u32) void {
+        self.surface.Fill(x, y, width, height, color)
+        self.show()
+    }
+
+    // Writes a line in the built-in 5 by 7 font, centred on cx, cy, each
+    // dot `scale` pixels square.
+    fn Text(&self, line String, cx i64, cy i64, scale i64, color u32) void {
+        const size = text.ByteLen(line)
+        const count = i64.From(size) else {
+            return
+        }
+        var x = cx - count * 6 * scale / 2
+        const y = cy - 7 * scale / 2
+        var offset u64 = 0
+        while offset < size {
+            const rune = texts.RuneAt(line, offset)
+            offset += rune.Width
+            self.glyph(glyphOf(rune.Code), x, y, scale, color)
+            x += 6 * scale
+        }
+        self.show()
+    }
+
+    fn glyph(&self, glyph u64, x i64, y i64, scale i64, color u32) void {
+        var column u64 = 0
+        while column < 5 {
+            const bits = (glyph >> ((4 - column) * 8)) & 255
+            var row u64 = 0
+            while row < 7 {
+                if ((bits >> row) & 1) == 1 {
+                    const left = x + wideOf(column) * scale
+                    const top = y + wideOf(row) * scale
+                    self.surface.Fill(left, top, scale, scale, color)
+                }
+                row += 1
+            }
+            column += 1
+        }
+    }
+
+    // Returns the pixels as the screen holds them, rows `Stride` bytes
+    // apart.
+    fn Pixels(self) own bytes.Bytes {
+        match self.surface.Strided(self.Stride) {
+            Ok(data): data
+            Err(error): bytes.FromText("")
+        }
+    }
+
+    // Lets the screen go.
+    fn Close(&self) void {
+        const mapping = replace self.mapping with .None
+        match mapping {
+            Some(found): {}
+            None: {}
+        }
+        const file = replace self.file with .None
+        match file {
+            Some(found): {}
+            None: {}
+        }
+    }
+}
+
+fn wideOf(value u64) i64 {
+    match i64.From(value) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn narrowed(value i64) u32 {
+    match u32.From(value) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn displayOf(
+    $file Option<own linux.File>,
+    $mapping Option<own linux.Mapping>,
+    width i64,
+    height i64,
+    stride u64
+) Result<own Display, String> {
+    const surface = match pixels.NewSurface(narrowed(width), narrowed(height)) {
+        Ok(found): found
+        Err(error): {
+            return .Err(pixels.Describe(error))
+        }
+    }
+    .Ok(own Display {
+        file = file
+        mapping = mapping
+        surface = surface
+        W = width
+        H = height
+        Stride = stride
+    })
+}
+
+fn little32(data bytes.Bytes, offset u64) u64 {
+    var value u64 = 0
+    var index u64 = 4
+    while index > 0 {
+        index -= 1
+        match data.At(offset + index) {
+            Ok(found): {
+                value = value * 256 + found
+            }
+            Err(error): {
+                return 0
+            }
+        }
+    }
+    value
+}
+
+fn systemFailure(error linux.Error) String {
+    linux.ErrorText(linux.ErrorNumber(error))
+}
+
+// Opens a framebuffer device of 32 bits a pixel; a file that is no
+// framebuffer is refused.
+fn OpenDisplay(path String) Result<own Display, String> {
+    const file = linux.Open(path, .ReadWrite) else error {
+        return .Err(gofiles.PathFailure("open", path, error))
+    }
+    const variable = match file.Control(17920, bytes.FromText(""), 160) {
+        Ok(found): found
+        Err(error): {
+            return .Err("not a framebuffer")
+        }
+    }
+    const fixed = file.Control(17922, bytes.FromText(""), 80) else error {
+        return .Err(systemFailure(error))
+    }
+    if little32(variable, 24) != 32 return .Err(DepthUnsupported())
+    const memory = little32(fixed, 24)
+    const mapping = linux.Map(file.Descriptor(), 0, memory, .ReadWrite) else error {
+        return .Err(systemFailure(error))
+    }
+    const width = wideOf(little32(variable, 0))
+    const height = wideOf(little32(variable, 4))
+    displayOf(.Some(file), .Some(mapping), width, height, little32(fixed, 48))
+}
+
+// Opens a file that stands for a framebuffer of a size, making it when
+// it is missing, for showing a screen in a window or a test.
+fn OpenSizedDisplay(path String, width i64, height i64) Result<own Display, String> {
+    if width <= 0 || height <= 0 return .Err("not a framebuffer")
+    const flags = linux.ReadWriteFlag() | linux.CreateFlag()
+    const descriptor = linux.OpenFile(path, flags, 384) else error {
+        return .Err(gofiles.PathFailure("open", path, error))
+    }
+    const size = match u64.From(width * height * 4) {
+        Ok(found): found
+        Err(error): {
+            linux.CloseDescriptor(descriptor)
+            return .Err("not a framebuffer")
+        }
+    }
+    match linux.Resize(descriptor, size) {
+        Ok: {}
+        Err(error): {
+            linux.CloseDescriptor(descriptor)
+            return .Err(gofiles.PathFailure("truncate", path, error))
+        }
+    }
+    const mapped = linux.Map(descriptor, 0, size, .ReadWrite)
+    linux.CloseDescriptor(descriptor)
+    const mapping = mapped else error {
+        return .Err(systemFailure(error))
+    }
+    const stride = match u64.From(width * 4) {
+        Ok(found): found
+        Err(error): 0
+    }
+    displayOf(.None, .Some(mapping), width, height, stride)
+}
+
+// Makes a display held in memory alone.
+fn NewCanvas(width i64, height i64) Result<own Display, String> {
+    const stride = match u64.From(width * 4) {
+        Ok(found): found
+        Err(error): 0
+    }
+    displayOf(.None, .None, width, height, stride)
+}
+
+fn inputSync() u64 {
+    0
+}
+
+fn inputKey() u64 {
+    1
+}
+
+fn inputRelative() u64 {
+    2
+}
+
+fn inputAbsolute() u64 {
+    3
+}
+
+fn buttonLeft() u64 {
+    272
+}
+
+fn buttonTouch() u64 {
+    330
+}
+
+fn buttonLast() u64 {
+    351
+}
+
+// The range an absolute axis of an input device reports.
+struct AxisRange {
+    // Holds the device the range belongs to.
+    Device i64
+    // Holds the smallest value.
+    Low i64
+    // Holds the largest value.
+    High i64
+}
+
+// The pointer a screen shows over the picture: moved by mice, set by
+// touchscreens and tablets, and turned into input events for the Core
+// at each report the devices end.
+struct Pointer {
+    // Holds the position across the screen in pixels.
+    X f64
+    // Holds the position down the screen in pixels.
+    Y f64
+    // Holds the width of the screen.
+    W i64
+    // Holds the height of the screen.
+    H i64
+    acrossRanges own collections.Queue<AxisRange>
+    downRanges own collections.Queue<AxisRange>
+    pending own collections.Queue<InputEvent>
+    fit Fit
+    moved bool
+
+    // Sets where the picture is, so positions are told within it.
+    fn SetFit(&self, fit Fit) void {
+        self.fit = fit
+    }
+
+    // Keeps the range of an absolute axis of a device: 0 across, 1 down.
+    fn SetRange(&self, device i64, axis u64, low i64, high i64) void {
+        if high <= low return
+        const range = AxisRange { Device = device Low = low High = high }
+        if axis == 0 {
+            self.acrossRanges.Enqueue(range)
+            return
+        }
+        self.downRanges.Enqueue(range)
+    }
+
+    fn normalized(self) Position {
+        var fit = self.fit
+        if fit.W == 0 {
+            fit = Fit { X = 0 Y = 0 W = self.W H = self.H }
+        }
+        const across = reals.Of(largest(fit.W - 1, 1))
+        const down = reals.Of(largest(fit.H - 1, 1))
+        const nx = reals.Clamped((self.X - reals.Of(fit.X)) / across, 0.0, 1.0)
+        const ny = reals.Clamped((self.Y - reals.Of(fit.Y)) / down, 0.0, 1.0)
+        Position { X = sixteen(nx * 65535.0) Y = sixteen(ny * 65535.0) }
+    }
+
+    fn movedAcross(&self, value f64) void {
+        self.X = reals.Clamped(value, 0.0, reals.Of(self.W - 1))
+        self.moved = true
+    }
+
+    fn movedDown(&self, value f64) void {
+        self.Y = reals.Clamped(value, 0.0, reals.Of(self.H - 1))
+        self.moved = true
+    }
+
+    fn absolute(&self, device i64, code u64, value i64) void {
+        if code == 0 {
+            match rangeOf(&self.acrossRanges, device) {
+                Some(found): {
+                    const span = reals.Of(found.High - found.Low)
+                    const part = reals.Of(value - found.Low) * reals.Of(self.W - 1)
+                    self.X = part / span
+                    self.moved = true
+                }
+                None: {}
+            }
+        }
+        if code == 1 {
+            match rangeOf(&self.downRanges, device) {
+                Some(found): {
+                    const span = reals.Of(found.High - found.Low)
+                    const part = reals.Of(value - found.Low) * reals.Of(self.H - 1)
+                    self.Y = part / span
+                    self.moved = true
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn event(&self, kind InputKind, code u64, value i64) void {
+        self.pending.Enqueue(InputEvent {
+            Kind = kind
+            Code = narrowed(wideOf(code))
+            Value = clampedValue(value)
+            X = 0
+            Y = 0
+        })
+    }
+
+    fn relative(&self, code u64, value i64) void {
+        if code == 0 {
+            self.movedAcross(self.X + reals.Of(value))
+        }
+        if code == 1 {
+            self.movedDown(self.Y + reals.Of(value))
+        }
+        if code == 8 {
+            self.event(.Wheel, 0, 0 - value)
+        }
+        if code == 6 {
+            self.event(.Wheel, 1, value)
+        }
+    }
+
+    fn key(&self, code u64, value i64) void {
+        if value == 2 return
+        if code == buttonTouch() {
+            self.event(.Button, buttonLeft(), value)
+            return
+        }
+        if code >= buttonLeft() && code <= buttonLast() {
+            self.event(.Button, code, value)
+            return
+        }
+        self.event(.Key, code, value)
+    }
+
+    fn report(&self) own collections.Queue<InputEvent> {
+        var out = collections.NewQueue<InputEvent>()
+        if self.moved {
+            const at = self.normalized()
+            out.Enqueue(InputEvent { Kind = .Motion Code = 0 Value = 0 X = at.X Y = at.Y })
+            self.moved = false
+        }
+        while self.pending.Len() > 0 {
+            match self.pending.Dequeue() {
+                Some(found): out.Enqueue(found)
+                None: {
+                    break
+                }
+            }
+        }
+        out
+    }
+
+    // Takes one event of a device and returns the events for the Core
+    // once the device ends a report.
+    fn Feed(
+        &self,
+        device i64,
+        kind u64,
+        code u64,
+        value i64
+    ) own collections.Queue<InputEvent> {
+        if kind == inputSync() return self.report()
+        if kind == inputRelative() {
+            self.relative(code, value)
+        }
+        if kind == inputAbsolute() {
+            self.absolute(device, code, value)
+        }
+        if kind == inputKey() {
+            self.key(code, value)
+        }
+        collections.NewQueue<InputEvent>()
+    }
+}
+
+struct Position {
+    X u16
+    Y u16
+}
+
+fn sixteen(value f64) u16 {
+    match u16.From(reals.Whole(value)) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn largest(left i64, right i64) i64 {
+    if left > right return left
+    right
+}
+
+fn clampedValue(value i64) i32 {
+    match i32.From(value) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn rangeOf(&ranges collections.Queue<AxisRange>, device i64) Option<AxisRange> {
+    var found Option<AxisRange> = .None
+    var count = ranges.Len()
+    while count > 0 {
+        count -= 1
+        match ranges.Dequeue() {
+            Some(range): {
+                if range.Device == device {
+                    found = .Some(range)
+                }
+                ranges.Enqueue(range)
+            }
+            None: {}
+        }
+    }
+    found
+}
+
+// Makes the pointer of a screen of a size, at its middle.
+fn NewPointer(width i64, height i64) own Pointer {
+    own Pointer {
+        X = reals.Of(width) / 2.0
+        Y = reals.Of(height) / 2.0
+        W = width
+        H = height
+        acrossRanges = collections.NewQueue<AxisRange>()
+        downRanges = collections.NewQueue<AxisRange>()
+        pending = collections.NewQueue<InputEvent>()
+        fit = noFit()
+        moved = false
+    }
+}
+
+// An event of an input device as the kernel reports it.
+struct RawInput {
+    // Holds the device it came from.
+    Device i64
+    // Holds the event type.
+    Kind u64
+    // Holds the event code.
+    Code u64
+    // Holds the value.
+    Value i64
+}
+
+// An input device a screen takes for itself.
+struct InputDevice {
+    file own linux.File
+    // Holds the number of the device among the ones opened.
+    Id i64
+
+    // Returns the descriptor, to watch with a poller.
+    fn Descriptor(self) i32 {
+        self.file.Descriptor()
+    }
+
+    // Reads the events waiting on the device; an error when it is gone.
+    fn Read(self) Result<own collections.Queue<RawInput>, String> {
+        var out = collections.NewQueue<RawInput>()
+        const data = match linux.ReadSome(self.file.Descriptor(), 1536) {
+            Ok(found): found
+            Err(error): {
+                if linux.NothingYet(error) return .Ok(out)
+                return .Err(systemFailure(error))
+            }
+        }
+        const size = match data.Len() {
+            Ok(found): found
+            Err(error): 0
+        }
+        if size == 0 return .Err("EOF")
+        var offset u64 = 0
+        while offset + 24 <= size {
+            const kind = little32(data, offset + 16) & 65535
+            const code = little32(data, offset + 16) >> 16
+            const value = signed32(little32(data, offset + 20))
+            out.Enqueue(RawInput { Device = self.Id Kind = kind Code = code Value = value })
+            offset += 24
+        }
+        .Ok(out)
+    }
+}
+
+fn axisOf(file linux.File, request u64) Option<AxisRange> {
+    const info = match file.Control(request, bytes.FromText(""), 24) {
+        Ok(found): found
+        Err(error): {
+            return .None
+        }
+    }
+    const low = signed32(little32(info, 4))
+    const high = signed32(little32(info, 8))
+    if high <= low return .None
+    .Some(AxisRange { Device = 0 Low = low High = high })
+}
+
+fn signed32(value u64) i64 {
+    const wide = wideOf(value)
+    if value >= 2147483648 return wide - 4294967296
+    wide
+}
+
+// Opens the event devices of a folder, takes them for this screen alone,
+// and gives the pointer the ranges of their absolute axes. A device that
+// cannot be opened keeps its number.
+fn OpenInputs(dir String, &pointer Pointer) own collections.Queue<own InputDevice> {
+    var out = collections.NewQueue<own InputDevice>()
+    const names = gofiles.SortedNames(dir)
+    var index = 0
+    var id i64 = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if !text.StartsWith(name, "event") continue
+        const number = id
+        id += 1
+        const file = match linux.Open(dir + "/" + name, .Read) {
+            Ok(found): found
+            Err(error): {
+                continue
+            }
+        }
+        match axisOf(file, 2149074240) {
+            Some(found): pointer.SetRange(number, 0, found.Low, found.High)
+            None: {}
+        }
+        match axisOf(file, 2149074241) {
+            Some(found): pointer.SetRange(number, 1, found.Low, found.High)
+            None: {}
+        }
+        // A device another program holds still reports to this one.
+        discard file.ControlValue(1074021776, 1)
+        // A device that blocks only slows the loop down.
+        discard linux.DoNotWait(file.Descriptor())
+        out.Enqueue(own InputDevice { file = file Id = number })
+    }
+    out
+}
