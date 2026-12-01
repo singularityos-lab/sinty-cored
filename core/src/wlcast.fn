@@ -1,0 +1,542 @@
+package sinty.core
+
+import pixels
+import reals
+import std.collections
+import std.text
+import wayland
+
+// Says the window to cast is not open on this desktop.
+fn WaylandNotOpen() String {
+    "the window is not open on this desktop"
+}
+
+// Says the window being cast was closed.
+fn WaylandWindowGone() String {
+    "the window was closed"
+}
+
+// Says the desktop does not hand its input to other devices.
+fn WaylandNoShare() String {
+    "the desktop does not hand its input to other devices"
+}
+
+// A rectangle in pixels.
+struct Rect {
+    // Holds the left edge.
+    X i64
+    // Holds the top edge.
+    Y i64
+    // Holds the width.
+    W i64
+    // Holds the height.
+    H i64
+}
+
+struct toplevelHandle {
+    id u32
+    identifier String
+}
+
+// One window of the desktop cast on its own: its pixels captured, input
+// played on it and nowhere else. Captures run like those of
+// `WaylandDesktop`.
+struct WaylandCast {
+    link own wlLink
+    shm u32
+    list u32
+    window u32
+    session u32
+    handles own collections.Queue<toplevelHandle>
+    identifier String
+    geometry Rect
+    closed bool
+    stopped bool
+    bufferWidth i64
+    bufferHeight i64
+    formats own collections.Queue<u32>
+    settled bool
+    target own wlShm
+    frame u32
+    capturing bool
+    onDamage bool
+    ready bool
+    failed bool
+    reason u32
+    attempt u64
+    deadline u64
+    captured Option<own WaylandCaptured>
+
+    // Returns the descriptor to watch for what the compositor sends.
+    fn Descriptor(self) i32 {
+        self.link.connection.Descriptor()
+    }
+
+    fn handleAll(&self, $events own collections.Queue<wayland.Event>) void {
+        var listed = events
+        while listed.Len() > 0 {
+            match listed.Dequeue() {
+                Some(event): self.handle(event)
+                None: {}
+            }
+        }
+    }
+
+    fn handle(&self, event wayland.Event) void {
+        if self.link.absorb(event) return
+        var args = wayland.ArgsOf(event)
+        const object = event.Object
+        if object == self.list {
+            if event.Opcode != 0 return
+            const id = args.U32()
+            if args.Short return
+            self.handles.Enqueue(toplevelHandle { id = id identifier = "" })
+            return
+        }
+        if object == self.window {
+            self.windowEvent(event.Opcode, &args)
+            return
+        }
+        if object == self.session && object != 0 {
+            self.sessionEvent(event.Opcode, &args)
+            return
+        }
+        if object == self.frame && object != 0 {
+            if event.Opcode == 3 {
+                self.ready = true
+            }
+            if event.Opcode == 4 {
+                self.failed = true
+                self.reason = args.U32()
+            }
+            return
+        }
+        if event.Opcode == 4 {
+            self.named(object, &args)
+        }
+    }
+
+    fn named(&self, object u32, &args wayland.Args) void {
+        const identifier = textOr(&args)
+        var count = self.handles.Len()
+        while count > 0 {
+            count -= 1
+            match self.handles.Dequeue() {
+                Some(entry): {
+                    var kept = entry
+                    if kept.id == object {
+                        kept.identifier = text.Copy(identifier)
+                    }
+                    self.handles.Enqueue($kept)
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn windowEvent(&self, opcode u16, &args wayland.Args) void {
+        if opcode == 0 {
+            self.identifier = textOr(&args)
+            return
+        }
+        if opcode == 1 {
+            const x = args.I32()
+            const y = args.I32()
+            const w = args.I32()
+            const h = args.I32()
+            if args.Short return
+            self.geometry = Rect {
+                X = i64.From(x)
+                Y = i64.From(y)
+                W = i64.From(w)
+                H = i64.From(h)
+            }
+            return
+        }
+        if opcode == 2 {
+            self.closed = true
+        }
+    }
+
+    fn sessionEvent(&self, opcode u16, &args wayland.Args) void {
+        if opcode == 0 {
+            const width = args.U32()
+            const height = args.U32()
+            if args.Short return
+            self.bufferWidth = i64.From(width)
+            self.bufferHeight = i64.From(height)
+            self.formats = collections.NewQueue<u32>()
+            self.settled = false
+            return
+        }
+        if opcode == 1 {
+            const format = args.U32()
+            if args.Short return
+            self.formats.Enqueue(format)
+            return
+        }
+        if opcode == 4 {
+            self.settled = true
+        }
+        if opcode == 5 {
+            self.stopped = true
+        }
+    }
+
+    fn handleOf(&self, identifier String) u32 {
+        var found u32 = 0
+        var count = self.handles.Len()
+        while count > 0 {
+            count -= 1
+            match self.handles.Dequeue() {
+                Some(entry): {
+                    if entry.identifier == identifier && identifier != "" {
+                        found = entry.id
+                    }
+                    self.handles.Enqueue($entry)
+                }
+                None: {}
+            }
+        }
+        found
+    }
+
+    fn format(&self) u32 {
+        var best u32 = 0
+        var count = self.formats.Len()
+        while count > 0 {
+            count -= 1
+            match self.formats.Dequeue() {
+                Some(format): {
+                    const better = formatRank(format) > formatRank(best)
+                    if better || best == 0 && formatRank(format) > 0 {
+                        best = format
+                    }
+                    self.formats.Enqueue(format)
+                }
+                None: {}
+            }
+        }
+        best
+    }
+
+    // Returns where the window lies within the captured buffer.
+    fn Geometry(self) Rect {
+        const g = self.geometry
+        const outside = g.X < 0 || g.Y < 0 || g.X + g.W > self.bufferWidth ||
+            g.Y + g.H > self.bufferHeight
+        if g.W <= 0 || g.H <= 0 || outside {
+            return Rect { X = 0 Y = 0 W = self.bufferWidth H = self.bufferHeight }
+        }
+        Rect { X = g.X Y = g.Y W = g.W H = g.H }
+    }
+
+    // Starts capturing the window, as `WaylandDesktop.StartCapture` does.
+    fn StartCapture(&self, cursor bool, onDamage bool) Result<void, String> {
+        if self.capturing return .Err("a capture is already under way")
+        self.captured = .None
+        self.onDamage = onDamage
+        self.attempt = 0
+        discard cursor
+        self.begin()
+    }
+
+    fn begin(&self) Result<void, String> {
+        if self.closed || self.stopped return .Err(WaylandWindowGone())
+        const format = self.format()
+        if formatRank(format) == 0 return .Err(WaylandFormat())
+        const width = u32Of(u64From(self.bufferWidth))
+        const height = u32Of(u64From(self.bufferHeight))
+        const stride = u64From(self.bufferWidth * 4)
+        const shm = self.shm
+        self.target.ensure(&self.link, shm, format, width, height, stride) else reason {
+            return .Err(reason)
+        }
+        self.ready = false
+        self.failed = false
+        self.reason = 0
+        self.frame = self.link.NewId()
+        var made = wayland.NewRequest(self.session, 0)
+        made.U32(self.frame)
+        self.link.send(&made)
+        var attach = wayland.NewRequest(self.frame, 1)
+        attach.U32(self.target.buffer)
+        self.link.send(&attach)
+        var damage = wayland.NewRequest(self.frame, 2)
+        damage.I32(0)
+        damage.I32(0)
+        damage.I32(i32Of(u64.From(width)))
+        damage.I32(i32Of(u64.From(height)))
+        self.link.send(&damage)
+        self.link.sendEmpty(self.frame, 3)
+        var wait u64 = 3000
+        if self.onDamage {
+            wait = 1000
+        }
+        self.deadline = nowMilliseconds() + wait
+        self.capturing = true
+        self.link.checked()
+    }
+
+    fn endFrame(&self) void {
+        self.link.sendEmpty(self.frame, 0)
+        self.frame = 0
+        self.capturing = false
+    }
+
+    fn settle(&self) void {
+        if !self.capturing || !self.ready && !self.failed return
+        const failed = self.failed
+        const reason = self.reason
+        self.endFrame()
+        if !failed {
+            self.captured = .Some(self.taken())
+            return
+        }
+        if reason == 1 && self.attempt < 3 {
+            self.attempt += 1
+            match self.link.roundtrip() {
+                Ok(events): self.handleAll($events)
+                Err(problem): {
+                    self.captured = .Some(capturedFailure(problem))
+                    return
+                }
+            }
+            match self.begin() {
+                Ok: {}
+                Err(problem): {
+                    self.captured = .Some(capturedFailure(problem))
+                }
+            }
+            return
+        }
+        if reason == 2 {
+            self.captured = .Some(capturedFailure(WaylandWindowGone()))
+            return
+        }
+        self.captured = .Some(capturedFailure(WaylandFailed()))
+    }
+
+    fn taken(&self) own WaylandCaptured {
+        const frame = self.target.take() else reason {
+            return capturedFailure(reason)
+        }
+        const g = self.Geometry()
+        const whole = g.X == 0 && g.Y == 0 && g.W == i64.From(frame.Width) &&
+            g.H == i64.From(frame.Height)
+        if whole return capturedFrame($frame)
+        const area = pixels.Area {
+            X = u32Of(u64From(g.X))
+            Y = u32Of(u64From(g.Y))
+            Width = u32Of(u64From(g.W))
+            Height = u32Of(u64From(g.H))
+        }
+        const cut = pixels.Crop(frame.Pixels, frame.Stride, area) else error {
+            return capturedFailure(pixels.Describe(error))
+        }
+        capturedFrame(own WaylandFrame {
+            Width = area.Width
+            Height = area.Height
+            Stride = u64.From(area.Width) * 4
+            Format = frame.Format
+            Pixels = cut
+        })
+    }
+
+    // Tells whether a capture is under way.
+    fn Capturing(self) bool {
+        self.capturing
+    }
+
+    // Returns when the capture under way gives up.
+    fn CaptureDeadline(self) Option<u64> {
+        if !self.capturing return .None
+        .Some(self.deadline)
+    }
+
+    // Ends a capture whose time ran out.
+    fn Expire(&self, now u64) void {
+        if !self.capturing || now < self.deadline return
+        self.endFrame()
+        if self.onDamage {
+            self.captured = .Some(capturedNothing())
+            return
+        }
+        self.captured = .Some(capturedFailure(self.link.problem(.TimedOut)))
+    }
+
+    // Reads what the compositor sent.
+    fn Dispatch(&self) Result<void, String> {
+        match self.link.read() {
+            Ok(events): self.handleAll($events)
+            Err(reason): {
+                if self.capturing {
+                    self.endFrame()
+                    self.captured = .Some(capturedFailure(text.Copy(reason)))
+                }
+                return .Err(reason)
+            }
+        }
+        self.settle()
+        self.link.checked()
+    }
+
+    // Returns how the last capture went, once it ended.
+    fn TakeCaptured(&self) Option<own WaylandCaptured> {
+        replace self.captured with .None
+    }
+
+    // Moves the pointer to x of w and y of h across the window.
+    fn MoveTo(&self, x u32, y u32, w u32, h u32) void {
+        const g = self.Geometry()
+        const across = reals.OfUnsigned(u64.From(x)) / reals.OfUnsigned(u64.From(atLeast(w)))
+        const down = reals.OfUnsigned(u64.From(y)) / reals.OfUnsigned(u64.From(atLeast(h)))
+        const px = reals.Of(g.X) + across * reals.Of(notBelowZero(g.W - 1))
+        const py = reals.Of(g.Y) + down * reals.Of(notBelowZero(g.H - 1))
+        var request = wayland.NewRequest(self.window, 1)
+        request.Fixed(px)
+        request.Fixed(py)
+        self.link.send(&request)
+    }
+
+    // Presses or releases a button.
+    fn Button(&self, code u32, pressed bool) void {
+        var request = wayland.NewRequest(self.window, 2)
+        request.U32(code)
+        request.U32(pressedState(pressed))
+        self.link.send(&request)
+    }
+
+    // Scrolls by whole steps.
+    fn Scroll(&self, vertical bool, steps i32) void {
+        var axis u32 = 1
+        if vertical {
+            axis = 0
+        }
+        var request = wayland.NewRequest(self.window, 3)
+        request.U32(axis)
+        request.I32(steps)
+        self.link.send(&request)
+    }
+
+    // Presses or releases a key.
+    fn Key(&self, code u32, pressed bool) void {
+        var request = wayland.NewRequest(self.window, 4)
+        request.U32(code)
+        request.U32(pressedState(pressed))
+        self.link.send(&request)
+    }
+
+    // Sends nothing more: every request is written as it is made.
+    fn Flush(&self) Result<void, String> {
+        .Ok
+    }
+
+    // Lets the buffer and the connection go.
+    fn Close(&self) void {
+        self.target.release(&self.link)
+        self.link.close()
+    }
+}
+
+fn atLeast(value u32) u32 {
+    if value < 1 return 1
+    value
+}
+
+fn notBelowZero(value i64) i64 {
+    if value < 0 return 0
+    value
+}
+
+// Reads a string argument, nothing when it is null.
+fn textOr(&args wayland.Args) String {
+    match args.NullableText() {
+        Some(found): found
+        None: ""
+    }
+}
+
+// Opens a cast of the window that the process `pid` opened under an
+// app id, once the compositor described its buffer.
+fn OpenCast(socket String, appId String, pid i64) Result<own WaylandCast, String> {
+    const dialed = wlDial(socket) else reason {
+        return .Err(reason)
+    }
+    var link = dialed
+    if link.version("zsingularity_input_share_manager_v1") < 3 {
+        return .Err(WaylandNoShare())
+    }
+    const manager = link.bind("zsingularity_input_share_manager_v1", 3)
+    const shm = link.bind("wl_shm", 1)
+    const list = link.bind("ext_foreign_toplevel_list_v1", 1)
+    const sources = link.bind("ext_foreign_toplevel_image_capture_source_manager_v1", 1)
+    const copier = link.bind("ext_image_copy_capture_manager_v1", 1)
+    if shm == 0 || list == 0 || sources == 0 || copier == 0 return .Err(WaylandMissing())
+    const window = link.NewId()
+    var asked = wayland.NewRequest(manager, 3)
+    asked.U32(window)
+    asked.Text(appId)
+    asked.I32(i32Of(u64From(pid)))
+    link.send(&asked)
+    var cast = own WaylandCast {
+        link = link
+        shm = shm
+        list = list
+        window = window
+        session = 0
+        handles = collections.NewQueue<toplevelHandle>()
+        identifier = ""
+        geometry = Rect { X = 0 Y = 0 W = 0 H = 0 }
+        closed = false
+        stopped = false
+        bufferWidth = 0
+        bufferHeight = 0
+        formats = collections.NewQueue<u32>()
+        settled = false
+        target = noShm()
+        frame = 0
+        capturing = false
+        onDamage = false
+        ready = false
+        failed = false
+        reason = 0
+        attempt = 0
+        deadline = 0
+        captured = .None
+    }
+    var round = 0
+    while round < 2 {
+        round += 1
+        const events = cast.link.roundtrip() else reason {
+            return .Err(reason)
+        }
+        cast.handleAll($events)
+    }
+    const identifier = text.Copy(cast.identifier)
+    const handle = cast.handleOf(identifier)
+    if cast.closed || identifier == "" || handle == 0 return .Err(WaylandNotOpen())
+    const source = cast.link.NewId()
+    var sourced = wayland.NewRequest(sources, 0)
+    sourced.U32(source)
+    sourced.U32(handle)
+    cast.link.send(&sourced)
+    cast.session = cast.link.NewId()
+    var session = wayland.NewRequest(copier, 0)
+    session.U32(cast.session)
+    session.U32(source)
+    session.U32(0)
+    cast.link.send(&session)
+    const until = nowMilliseconds() + 5000
+    while !cast.settled && !cast.stopped {
+        const events = cast.link.await(until) else reason {
+            return .Err(reason)
+        }
+        cast.handleAll($events)
+        cast.link.checked() else reason {
+            return .Err(reason)
+        }
+    }
+    if cast.stopped return .Err(WaylandWindowGone())
+    .Ok(cast)
+}

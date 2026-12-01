@@ -1,0 +1,542 @@
+package sinty.core
+
+import linux
+import reals
+import std.bytes
+import std.collections
+import std.text
+import wayland
+
+fn stageIdle() u64 {
+    0
+}
+
+fn stageOffering() u64 {
+    1
+}
+
+fn stageCopying() u64 {
+    2
+}
+
+fn keymapText(layout String) String {
+    "xkb_keymap {\n\txkb_keycodes { include \"evdev+aliases(qwerty)\" };\n" +
+        "\txkb_types { include \"complete\" };\n" +
+        "\txkb_compat { include \"complete\" };\n" +
+        "\txkb_symbols { include \"pc+" + layout + "+inet(evdev)\" };\n};\n"
+}
+
+fn validLayout(layout String) bool {
+    const size = text.ByteLen(layout)
+    if size == 0 || size > 16 return false
+    var index u64 = 0
+    while index < size {
+        const letter = text.ByteAt(layout, index) else {
+            return false
+        }
+        if letter < 97 || letter > 122 return false
+        index += 1
+    }
+    true
+}
+
+fn modifierOf(code u32) u32 {
+    if code == 42 || code == 54 return 1
+    if code == 58 return 2
+    if code == 29 || code == 97 return 4
+    if code == 56 return 8
+    if code == 125 || code == 126 return 64
+    if code == 100 return 128
+    0
+}
+
+fn pressedState(pressed bool) u32 {
+    if pressed return 1
+    0
+}
+
+// The desktop of a session as a Wayland client sees it: its first
+// output to capture and a virtual pointer and keyboard to drive.
+//
+// A capture runs alongside everything else: `StartCapture` begins it,
+// `Dispatch` reads what the compositor sends whenever `Descriptor` is
+// readable, `Expire` ends it at `CaptureDeadline`, and `TakeCaptured`
+// returns how it went.
+struct WaylandDesktop {
+    link own wlLink
+    shm u32
+    seat u32
+    output u32
+    copier u32
+    pointers u32
+    keyboards u32
+    pointer u32
+    keyboard u32
+    depressed u32
+    locked u32
+    outWidth i64
+    outHeight i64
+    outScale i64
+    target own wlShm
+    stage u64
+    frame u32
+    offer u32
+    onDamage bool
+    offered bool
+    format u32
+    width u32
+    height u32
+    stride u64
+    copyDeadline u64
+    offerDeadline u64
+    captured Option<own WaylandCaptured>
+
+    // Returns the descriptor to watch for what the compositor sends.
+    fn Descriptor(self) i32 {
+        self.link.connection.Descriptor()
+    }
+
+    // Tells whether the screen can be captured.
+    fn CanCapture(self) bool {
+        self.shm != 0 && self.copier != 0 && self.output != 0
+    }
+
+    // Tells whether input can be played on the desktop.
+    fn CanInject(self) bool {
+        self.pointers != 0 && self.keyboards != 0 && self.seat != 0
+    }
+
+    // Returns the size of the output in logical pixels, asking the
+    // compositor first.
+    fn Size(&self) Size2 {
+        if self.output != 0 {
+            match self.link.roundtrip() {
+                Ok(events): self.handleAll($events)
+                Err(reason): {}
+            }
+        }
+        if self.outScale < 1 {
+            return Size2 { Width = self.outWidth Height = self.outHeight }
+        }
+        Size2 {
+            Width = self.outWidth / self.outScale
+            Height = self.outHeight / self.outScale
+        }
+    }
+
+    fn handleAll(&self, $events own collections.Queue<wayland.Event>) void {
+        var listed = events
+        while listed.Len() > 0 {
+            match listed.Dequeue() {
+                Some(event): self.handle(event)
+                None: {}
+            }
+        }
+    }
+
+    fn handle(&self, event wayland.Event) void {
+        if self.link.absorb(event) return
+        if event.Object == self.output {
+            self.outputEvent(event)
+            return
+        }
+        if self.stage == stageIdle() return
+        if event.Object == self.frame {
+            self.frameEvent(event)
+            return
+        }
+        if event.Object == self.offer && self.stage == stageOffering() {
+            self.offer = 0
+            self.copy()
+        }
+    }
+
+    fn outputEvent(&self, event wayland.Event) void {
+        var args = wayland.ArgsOf(event)
+        if event.Opcode == 1 {
+            const flags = args.U32()
+            const width = args.I32()
+            const height = args.I32()
+            if !args.Short && (flags & 1) != 0 {
+                self.outWidth = i64.From(width)
+                self.outHeight = i64.From(height)
+            }
+            return
+        }
+        if event.Opcode != 3 return
+        const scale = i64.From(args.I32())
+        if args.Short return
+        self.outScale = scale
+        if scale < 1 {
+            self.outScale = 1
+        }
+    }
+
+    fn frameEvent(&self, event wayland.Event) void {
+        if event.Opcode == 0 {
+            var args = wayland.ArgsOf(event)
+            const format = args.U32()
+            const width = args.U32()
+            const height = args.U32()
+            const stride = args.U32()
+            if args.Short return
+            if !self.offered || formatRank(format) > formatRank(self.format) {
+                self.format = format
+                self.width = width
+                self.height = height
+                self.stride = u64.From(stride)
+                self.offered = true
+            }
+            return
+        }
+        if self.stage != stageCopying() return
+        if event.Opcode == 2 {
+            match self.target.take() {
+                Ok(frame): self.finish(capturedFrame($frame))
+                Err(reason): self.finish(capturedFailure(reason))
+            }
+            return
+        }
+        if event.Opcode == 3 {
+            self.finish(capturedFailure(WaylandFailed()))
+        }
+    }
+
+    fn copy(&self) void {
+        if !self.offered {
+            self.finish(capturedFailure(WaylandFailed()))
+            return
+        }
+        if formatRank(self.format) == 0 {
+            self.finish(capturedFailure(WaylandFormat()))
+            return
+        }
+        const shm = self.shm
+        const format = self.format
+        const width = self.width
+        const height = self.height
+        const stride = self.stride
+        const made = self.target.ensure(&self.link, shm, format, width, height, stride)
+        match made {
+            Ok: {}
+            Err(reason): {
+                self.finish(capturedFailure(reason))
+                return
+            }
+        }
+        var request = wayland.NewRequest(self.frame, 0)
+        if self.onDamage {
+            request = wayland.NewRequest(self.frame, 2)
+            self.copyDeadline = nowMilliseconds() + 1000
+        }
+        request.U32(self.target.buffer)
+        self.link.send(&request)
+        self.stage = stageCopying()
+    }
+
+    fn finish(&self, $outcome own WaylandCaptured) void {
+        self.link.sendEmpty(self.frame, 1)
+        self.frame = 0
+        self.offer = 0
+        self.stage = stageIdle()
+        self.captured = .Some(outcome)
+    }
+
+    // Starts capturing the output, with the pointer drawn in when
+    // `cursor`; with `onDamage` it waits up to a second for the screen
+    // to change and comes to nothing when it does not.
+    fn StartCapture(&self, cursor bool, onDamage bool) Result<void, String> {
+        if !self.CanCapture() return .Err(WaylandMissing())
+        if self.stage != stageIdle() return .Err("a capture is already under way")
+        self.captured = .None
+        self.frame = self.link.NewId()
+        self.onDamage = onDamage
+        self.offered = false
+        self.format = 0
+        var request = wayland.NewRequest(self.copier, 0)
+        request.U32(self.frame)
+        request.I32(i32Of(u64.From(pressedState(cursor))))
+        request.U32(self.output)
+        self.link.send(&request)
+        const now = nowMilliseconds()
+        self.copyDeadline = now + 3000
+        self.offerDeadline = now + 5000
+        self.offer = self.link.sync()
+        self.stage = stageOffering()
+        self.link.checked()
+    }
+
+    // Tells whether a capture is under way.
+    fn Capturing(self) bool {
+        self.stage != stageIdle()
+    }
+
+    // Returns when the capture under way gives up, on the monotonic
+    // clock in milliseconds.
+    fn CaptureDeadline(self) Option<u64> {
+        if self.stage == stageOffering() return .Some(self.offerDeadline)
+        if self.stage == stageCopying() return .Some(self.copyDeadline)
+        .None
+    }
+
+    // Ends a capture whose time ran out.
+    fn Expire(&self, now u64) void {
+        if self.stage == stageOffering() && now >= self.offerDeadline {
+            self.finish(capturedFailure(self.link.problem(.TimedOut)))
+            return
+        }
+        if self.stage != stageCopying() || now < self.copyDeadline return
+        if self.onDamage {
+            self.finish(capturedNothing())
+            return
+        }
+        self.finish(capturedFailure(self.link.problem(.TimedOut)))
+    }
+
+    // Reads what the compositor sent. An error means the connection is
+    // gone; a capture under way ends with it.
+    fn Dispatch(&self) Result<void, String> {
+        match self.link.read() {
+            Ok(events): self.handleAll($events)
+            Err(reason): {
+                if self.stage != stageIdle() {
+                    self.finish(capturedFailure(text.Copy(reason)))
+                }
+                return .Err(reason)
+            }
+        }
+        self.link.checked()
+    }
+
+    // Returns how the last capture went, once it ended.
+    fn TakeCaptured(&self) Option<own WaylandCaptured> {
+        replace self.captured with .None
+    }
+
+    // Makes the virtual pointer and keyboard, the keyboard with an xkb
+    // layout of lowercase letters, `us` when it is anything else.
+    fn StartInput(&self, layout String) Result<void, String> {
+        if !self.CanInject() return .Err(WaylandMissing())
+        if self.pointer != 0 return .Ok
+        var chosen = text.Copy(layout)
+        if !validLayout(layout) {
+            chosen = "us"
+        }
+        self.pointer = self.link.NewId()
+        var pointer = wayland.NewRequest(self.pointers, 0)
+        pointer.U32(self.seat)
+        pointer.U32(self.pointer)
+        self.link.send(&pointer)
+        self.keyboard = self.link.NewId()
+        var keyboard = wayland.NewRequest(self.keyboards, 0)
+        keyboard.U32(self.seat)
+        keyboard.U32(self.keyboard)
+        self.link.send(&keyboard)
+        const keymap = bytes.FromText(keymapText(chosen) + "\0")
+        const size = lengthOf(keymap)
+        const descriptor = linux.MemoryFile("sinty-cored", size) else error {
+            return .Err(linux.Describe(error))
+        }
+        const mapping = linux.Map(descriptor, 0, size, .ReadWrite) else error {
+            linux.CloseDescriptor(descriptor)
+            return .Err(linux.Describe(error))
+        }
+        const wrote = mapping.Write(0, keymap)
+        match wrote {
+            Ok: {}
+            Err(error): {
+                linux.CloseDescriptor(descriptor)
+                return .Err(linux.Describe(error))
+            }
+        }
+        var sent = wayland.NewRequest(self.keyboard, 0)
+        sent.U32(1)
+        sent.Pass(descriptor)
+        sent.U32(u32Of(size))
+        self.link.send(&sent)
+        const answered = self.link.roundtrip()
+        linux.CloseDescriptor(descriptor)
+        const events = answered else reason {
+            return .Err(reason)
+        }
+        self.handleAll($events)
+        self.link.checked()
+    }
+
+    fn frameDone(&self) void {
+        self.link.sendEmpty(self.pointer, 4)
+    }
+
+    // Moves the pointer to x of w and y of h across the output.
+    fn MoveTo(&self, x u32, y u32, w u32, h u32) void {
+        if self.pointer == 0 return
+        var request = wayland.NewRequest(self.pointer, 1)
+        request.U32(self.link.now())
+        request.U32(x)
+        request.U32(y)
+        request.U32(w)
+        request.U32(h)
+        self.link.send(&request)
+        self.frameDone()
+    }
+
+    // Moves the pointer by a distance.
+    fn Move(&self, dx f64, dy f64) void {
+        if self.pointer == 0 return
+        var request = wayland.NewRequest(self.pointer, 0)
+        request.U32(self.link.now())
+        request.Fixed(dx)
+        request.Fixed(dy)
+        self.link.send(&request)
+        self.frameDone()
+    }
+
+    // Presses or releases a button.
+    fn Button(&self, code u32, pressed bool) void {
+        if self.pointer == 0 return
+        var request = wayland.NewRequest(self.pointer, 2)
+        request.U32(self.link.now())
+        request.U32(code)
+        request.U32(pressedState(pressed))
+        self.link.send(&request)
+        self.frameDone()
+    }
+
+    // Scrolls by whole steps, fifteen units each.
+    fn Scroll(&self, vertical bool, steps i32) void {
+        if self.pointer == 0 return
+        var axis u32 = 1
+        if vertical {
+            axis = 0
+        }
+        var request = wayland.NewRequest(self.pointer, 7)
+        request.U32(self.link.now())
+        request.U32(axis)
+        request.Fixed(reals.Of(i64.From(steps)) * 15.0)
+        request.I32(steps)
+        self.link.send(&request)
+        self.frameDone()
+    }
+
+    // Presses or releases a key, keeping the modifiers in step.
+    fn Key(&self, code u32, pressed bool) void {
+        if self.keyboard == 0 return
+        var request = wayland.NewRequest(self.keyboard, 1)
+        request.U32(self.link.now())
+        request.U32(code)
+        request.U32(pressedState(pressed))
+        self.link.send(&request)
+        const modifier = modifierOf(code)
+        if modifier == 0 return
+        const depressed = self.depressed
+        const locked = self.locked
+        self.applyModifier(code, modifier, pressed)
+        if depressed == self.depressed && locked == self.locked return
+        var modifiers = wayland.NewRequest(self.keyboard, 2)
+        modifiers.U32(self.depressed)
+        modifiers.U32(0)
+        modifiers.U32(self.locked)
+        modifiers.U32(0)
+        self.link.send(&modifiers)
+    }
+
+    fn applyModifier(&self, code u32, modifier u32, pressed bool) void {
+        if code == 58 {
+            if pressed {
+                self.locked = self.locked ^ modifier
+            }
+            return
+        }
+        if pressed {
+            self.depressed = self.depressed | modifier
+            return
+        }
+        self.depressed = self.depressed & (modifier ^ 4294967295)
+    }
+
+    // Waits until the compositor handled what was sent.
+    fn Flush(&self) Result<void, String> {
+        const events = self.link.roundtrip() else reason {
+            return .Err(reason)
+        }
+        self.handleAll($events)
+        self.link.checked()
+    }
+
+    // Lets the buffer and the connection go.
+    fn Close(&self) void {
+        self.target.release(&self.link)
+        self.link.close()
+    }
+}
+
+// A width and a height.
+struct Size2 {
+    // Holds the width.
+    Width i64
+    // Holds the height.
+    Height i64
+}
+
+// Connects to the compositor on a socket and binds what capture and
+// input need, whichever of them it offers.
+fn ConnectDesktop(socket String) Result<own WaylandDesktop, String> {
+    const dialed = wlDial(socket) else reason {
+        return .Err(reason)
+    }
+    var link = dialed
+    const shm = link.bind("wl_shm", 1)
+    const seat = link.bind("wl_seat", 1)
+    const copier = link.bind("zwlr_screencopy_manager_v1", 2)
+    const pointers = link.bind("zwlr_virtual_pointer_manager_v1", 1)
+    const keyboards = link.bind("zwp_virtual_keyboard_manager_v1", 1)
+    var output u32 = 0
+    var scale i64 = 0
+    match link.firstOutput() {
+        Some(first): {
+            scale = 1
+            output = link.bindGlobal(first, 2)
+        }
+        None: {}
+    }
+    var desktop = own WaylandDesktop {
+        link = link
+        shm = shm
+        seat = seat
+        output = output
+        copier = copier
+        pointers = pointers
+        keyboards = keyboards
+        pointer = 0
+        keyboard = 0
+        depressed = 0
+        locked = 0
+        outWidth = 0
+        outHeight = 0
+        outScale = scale
+        target = noShm()
+        stage = stageIdle()
+        frame = 0
+        offer = 0
+        onDamage = false
+        offered = false
+        format = 0
+        width = 0
+        height = 0
+        stride = 0
+        copyDeadline = 0
+        offerDeadline = 0
+        captured = .None
+    }
+    const first = desktop.link.roundtrip() else reason {
+        return .Err(reason)
+    }
+    desktop.handleAll($first)
+    if output != 0 {
+        const second = desktop.link.roundtrip() else reason {
+            return .Err(reason)
+        }
+        desktop.handleAll($second)
+    }
+    .Ok(desktop)
+}

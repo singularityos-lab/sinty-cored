@@ -1,0 +1,389 @@
+package sinty.core
+
+import gofiles
+import linux
+import reals
+import std.bytes
+import std.collections
+import std.env
+import std.format
+import std.fs
+import std.text
+
+// A headless compositor started for a test, with its socket.
+struct testCompositor {
+    process i32
+    directory String
+    Socket String
+
+    fn Stop(&self) void {
+        if self.process <= 0 return
+        // A compositor that already ended needs no signal.
+        discard linux.Signal(self.process, 9)
+        // Its exit status says nothing the test needs.
+        discard linux.WaitFor(self.process)
+        self.process = 0
+        // A leftover temporary directory only costs disk space.
+        discard fs.RemoveTree(self.directory, 4096, 8)
+    }
+}
+
+fn labwcPath() String {
+    match env.Get("LABWC") {
+        Ok(found): match found {
+            Some(value): text.Copy(value)
+            None: ""
+        }
+        Err(problem): ""
+    }
+}
+
+// Starts labwc headless with one output; nothing when LABWC does not
+// name a labwc binary.
+fn startCompositor() Option<own testCompositor> {
+    const binary = labwcPath()
+    if binary == "" return .None
+    const directory = gofiles.MakeTemporaryDirectory(envTemporary(), "wl") else reason {
+        panic(reason)
+    }
+    var program = linux.NewProgram(binary, binary + "\0")
+    const kept = gofiles.EnvironmentWithout(
+        "XDG_RUNTIME_DIR XDG_CONFIG_HOME WLR_BACKENDS WLR_HEADLESS_OUTPUTS WAYLAND_DISPLAY"
+    )
+    program.Environment = kept + "XDG_RUNTIME_DIR=" + directory + "\0" +
+        "XDG_CONFIG_HOME=" + directory + "/config\0" + "WLR_BACKENDS=headless\0" +
+        "WLR_HEADLESS_OUTPUTS=1\0" + "WAYLAND_DISPLAY=\0"
+    const process = linux.Start(program) else error {
+        panic("labwc: " + linux.Describe(error))
+    }
+    var tries = 0
+    while tries < 100 {
+        tries += 1
+        var number i64 = 0
+        while number < 10 {
+            const socket = directory + "/wayland-" + format.I64(number)
+            match linux.Status(socket) {
+                Ok(found): {
+                    return .Some(own testCompositor {
+                        process = process
+                        directory = directory
+                        Socket = socket
+                    })
+                }
+                Err(problem): {}
+            }
+            number += 1
+        }
+        linux.Pause(50)
+    }
+    panic("the compositor did not start")
+}
+
+fn envTemporary() String {
+    match env.Get("TMPDIR") {
+        Ok(found): match found {
+            Some(value): text.Copy(value)
+            None: "/tmp"
+        }
+        Err(problem): "/tmp"
+    }
+}
+
+fn halves(width i64, height i64, left u32, right u32) own bytes.Bytes {
+    const made = bytes.NewBuilder(u64From(width * height * 4)) else {
+        panic("builder")
+    }
+    var out = made
+    var y i64 = 0
+    while y < height {
+        var x i64 = 0
+        while x < width {
+            var color = left
+            if x >= width / 2 {
+                color = right
+            }
+            out.WriteByte(u64.From(color & 255)) else {
+                panic("write")
+            }
+            out.WriteByte(u64.From((color >> 8) & 255)) else {
+                panic("write")
+            }
+            out.WriteByte(u64.From((color >> 16) & 255)) else {
+                panic("write")
+            }
+            out.WriteByte(255) else {
+                panic("write")
+            }
+            x += 1
+        }
+        y += 1
+    }
+    const data = out.Finish() else {
+        panic("finish")
+    }
+    data
+}
+
+fn pumpWindow(&window WaylandWindow, milliseconds u64) void {
+    const until = nowMilliseconds() + milliseconds
+    const poller = linux.NewPoller() else {
+        panic("poller")
+    }
+    poller.Watch(window.Descriptor(), 1) else {
+        panic("watch")
+    }
+    while nowMilliseconds() < until {
+        const ready = poller.Wait(10) else {
+            panic("wait")
+        }
+        if ready.TimedOut continue
+        window.Dispatch() else reason {
+            panic(reason)
+        }
+    }
+}
+
+fn castWindow(
+    socket String,
+    app String,
+    left u32,
+    right u32
+) own WaylandWindow {
+    const opened = OpenWindow(socket, app, app, 320, 180) else reason {
+        panic(reason)
+    }
+    var window = opened
+    pumpWindow(&window, 400)
+    window.Draw(halves(320, 180, left, right), 320, 180)
+    pumpWindow(&window, 300)
+    window
+}
+
+// Runs the windows and the cast until a capture ends or the time runs
+// out, and returns the input each window heard.
+struct castBench {
+    target own WaylandWindow
+    other own WaylandWindow
+    cast own WaylandCast
+    heard own collections.Queue<InputEvent>
+    heardOther own collections.Queue<InputEvent>
+
+    fn Pump(&self, milliseconds u64, stopOnCapture bool) Option<own WaylandCaptured> {
+        const until = nowMilliseconds() + milliseconds
+        const poller = linux.NewPoller() else {
+            panic("poller")
+        }
+        if !self.target.Closed() {
+            poller.Watch(self.target.Descriptor(), 1) else {
+                panic("watch")
+            }
+        }
+        poller.Watch(self.other.Descriptor(), 2) else {
+            panic("watch")
+        }
+        poller.Watch(self.cast.Descriptor(), 3) else {
+            panic("watch")
+        }
+        while nowMilliseconds() < until {
+            const ready = poller.Wait(10) else {
+                panic("wait")
+            }
+            self.cast.Expire(nowMilliseconds())
+            if !ready.TimedOut {
+                self.serve(ready.Token)
+            }
+            self.collect()
+            if stopOnCapture {
+                match self.cast.TakeCaptured() {
+                    Some(found): {
+                        return .Some(found)
+                    }
+                    None: {}
+                }
+            }
+        }
+        .None
+    }
+
+    fn serve(&self, token u64) void {
+        if token == 1 {
+            self.target.Dispatch() else reason {
+                panic(reason)
+            }
+        }
+        if token == 2 {
+            self.other.Dispatch() else reason {
+                panic(reason)
+            }
+        }
+        if token == 3 {
+            self.cast.Dispatch() else reason {
+                panic(reason)
+            }
+        }
+    }
+
+    fn collect(&self) void {
+        var mine = self.target.TakeInput()
+        while mine.Len() > 0 {
+            match mine.Dequeue() {
+                Some(event): self.heard.Enqueue(event)
+                None: {}
+            }
+        }
+        var theirs = self.other.TakeInput()
+        while theirs.Len() > 0 {
+            match theirs.Dequeue() {
+                Some(event): self.heardOther.Enqueue(event)
+                None: {}
+            }
+        }
+    }
+
+    fn Wait(&self, kind u64) InputEvent {
+        const until = nowMilliseconds() + 3000
+        while nowMilliseconds() < until {
+            while self.heard.Len() > 0 {
+                match self.heard.Dequeue() {
+                    Some(event): {
+                        if inputKindNumber(event.Kind) == kind return event
+                    }
+                    None: {}
+                }
+            }
+            discard self.Pump(20, false)
+        }
+        panic("the cast window never got the event")
+    }
+
+    fn Capture(&self, onDamage bool) own WaylandCaptured {
+        self.cast.StartCapture(false, onDamage) else reason {
+            return capturedFailure(reason)
+        }
+        match self.Pump(5000, true) {
+            Some(found): found
+            None: panic("the capture never ended")
+        }
+    }
+}
+
+fn pixelAt(frame WaylandFrame, x u64, y u64) u64 {
+    const offset = y * frame.Stride + x * 4
+    var value u64 = 0
+    var index u64 = 0
+    while index < 3 {
+        const part = frame.Pixels.At(offset + index) else {
+            panic("outside the frame")
+        }
+        value = value | (part << (index * 8))
+        index += 1
+    }
+    value
+}
+
+fn near(a u64, b u64) bool {
+    var shift u64 = 0
+    while shift < 24 {
+        const left = wideOf((a >> shift) & 255)
+        const right = wideOf((b >> shift) & 255)
+        if left - right < 0 - 8 || left - right > 8 return false
+        shift += 8
+    }
+    true
+}
+
+fn castFails(socket String, app String, pid i64) String {
+    match OpenCast(socket, app, pid) {
+        Ok(found): "opened"
+        Err(reason): reason
+    }
+}
+
+test "one window is cast: its pixels, its input and its end" {
+    const started = startCompositor()
+    var compositor = match started {
+        Some(found): found
+        None: {
+            return
+        }
+    }
+    const socket = text.Copy(compositor.Socket)
+    const red u32 = 16711680
+    const blue u32 = 255
+    const green u32 = 65280
+    const target = castWindow(socket, "dev.sinty.CastTest", red, blue)
+    const other = castWindow(socket, "dev.sinty.Other", green, green)
+    const pid = i64.From(linux.Process())
+    const refused = castFails(socket, "dev.sinty.CastTest", pid + 1)
+    if refused != WaylandNotOpen() {
+        panic("cast of another process: " + refused)
+    }
+    expect(castFails(socket, "dev.sinty.Missing", 0) == WaylandNotOpen())
+    const opened = OpenCast(socket, "dev.sinty.CastTest", pid) else reason {
+        panic(reason)
+    }
+    var bench = own castBench {
+        target = target
+        other = other
+        cast = opened
+        heard = collections.NewQueue<InputEvent>()
+        heardOther = collections.NewQueue<InputEvent>()
+    }
+    discard bench.Pump(300, false)
+    var first = bench.Capture(false)
+    expect(first.Failure == "")
+    match first.TakeFrame() {
+        Some(frame): {
+            expect(frame.Width == 320 && frame.Height == 180)
+            expect(near(pixelAt(frame, 20, 90), u64.From(red)))
+            expect(near(pixelAt(frame, 300, 90), u64.From(blue)))
+        }
+        None: panic("no frame")
+    }
+    bench.heard = collections.NewQueue<InputEvent>()
+    bench.heardOther = collections.NewQueue<InputEvent>()
+    bench.cast.MoveTo(65535 / 4, 65535 / 2, 65535, 65535)
+    const moved = bench.Wait(1)
+    const x = reals.OfUnsigned(u64.From(moved.X)) / 65535.0
+    const y = reals.OfUnsigned(u64.From(moved.Y)) / 65535.0
+    expect(x >= 0.23 && x <= 0.27 && y >= 0.48 && y <= 0.52)
+    bench.cast.Button(272, true)
+    const down = bench.Wait(2)
+    expect(down.Code == 272 && down.Value == 1)
+    bench.cast.Button(272, false)
+    const up = bench.Wait(2)
+    expect(up.Code == 272 && up.Value == 0)
+    bench.cast.Scroll(true, 2)
+    const wheel = bench.Wait(3)
+    expect(wheel.Code == 0 && wheel.Value >= 1)
+    bench.cast.Key(30, true)
+    const pressed = bench.Wait(4)
+    expect(pressed.Code == 30 && pressed.Value == 1)
+    bench.cast.Key(30, false)
+    const released = bench.Wait(4)
+    expect(released.Code == 30 && released.Value == 0)
+    discard bench.Pump(200, false)
+    while bench.heardOther.Len() > 0 {
+        match bench.heardOther.Dequeue() {
+            Some(event): {
+                const kind = inputKindNumber(event.Kind)
+                expect(kind == 1)
+            }
+            None: {}
+        }
+    }
+    bench.target.Close()
+    const until = nowMilliseconds() + 5000
+    var gone = false
+    while !gone {
+        expect(nowMilliseconds() < until)
+        const outcome = bench.Capture(true)
+        if outcome.Failure == WaylandWindowGone() {
+            gone = true
+            continue
+        }
+        expect(outcome.Failure == "" || outcome.Failure == WaylandFailed())
+    }
+    bench.cast.Close()
+    compositor.Stop()
+}

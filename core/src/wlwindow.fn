@@ -1,0 +1,676 @@
+package sinty.core
+
+import linux
+import reals
+import std.bytes
+import std.collections
+import wayland
+
+// Says the compositor cannot open a window.
+fn WaylandNoWindow() String {
+    "the compositor cannot open a window"
+}
+
+struct windowBuffer {
+    pool u32
+    id u32
+    descriptor i32
+    mapping own linux.Mapping
+    width i64
+    height i64
+    busy bool
+}
+
+// A window of the session's desktop that shows a picture and hears the
+// pointer and the keys over it. Read what the compositor sends with
+// `Dispatch` whenever `Descriptor` is readable, then take the input
+// with `TakeInput`.
+struct WaylandWindow {
+    link own wlLink
+    shm u32
+    compositor u32
+    wmBase u32
+    seat u32
+    surface u32
+    xdgSurface u32
+    toplevel u32
+    pointer u32
+    keyboard u32
+    canvas own Display
+    frame own bytes.Bytes
+    hasFrame bool
+    frameWidth u64
+    frameHeight u64
+    pendingWidth i64
+    pendingHeight i64
+    configured bool
+    dirty bool
+    buffers own collections.Queue<own windowBuffer>
+    pressed own collections.Queue<u32>
+    px f64
+    py f64
+    wheelVertical f64
+    wheelHorizontal f64
+    closed bool
+    input own collections.Queue<InputEvent>
+
+    // Returns the descriptor to watch for what the compositor sends.
+    fn Descriptor(self) i32 {
+        self.link.connection.Descriptor()
+    }
+
+    // Tells whether the window was closed.
+    fn Closed(self) bool {
+        self.closed
+    }
+
+    // Returns the size of the window.
+    fn Size(self) Size2 {
+        Size2 { Width = self.canvas.W Height = self.canvas.H }
+    }
+
+    // Takes the input heard since the last call.
+    fn TakeInput(&self) own collections.Queue<InputEvent> {
+        replace self.input with collections.NewQueue<InputEvent>()
+    }
+
+    // Reads what the compositor sent; an error once the window is
+    // closed is not one.
+    fn Dispatch(&self) Result<void, String> {
+        if self.closed return .Ok
+        match self.link.read() {
+            Ok(events): self.handleAll($events)
+            Err(reason): {
+                if self.closed return .Ok
+                return .Err(reason)
+            }
+        }
+        self.link.checked()
+    }
+
+    // Clears the window and forgets the picture.
+    fn Clear(&self) void {
+        self.hasFrame = false
+        self.frame = bytes.FromText("")
+        self.canvas.Clear()
+        self.present()
+    }
+
+    // Writes a line of text centred on a point.
+    fn Text(&self, line String, cx i64, cy i64, scale i64, color u32) void {
+        self.canvas.Text(line, cx, cy, scale, color)
+        self.present()
+    }
+
+    // Shows a picture of four-byte pixels, fitted to the window.
+    fn Draw(&self, data bytes.Bytes, width u64, height u64) void {
+        self.frame = copiedBytes(data)
+        self.hasFrame = true
+        self.frameWidth = width
+        self.frameHeight = height
+        self.canvas.Draw(data, width, height)
+        self.present()
+    }
+
+    // Closes the window.
+    fn Close(&self) void {
+        self.closed = true
+        while self.buffers.Len() > 0 {
+            match self.buffers.Dequeue() {
+                Some(found): {
+                    var entry = found
+                    self.freeBuffer(&entry)
+                }
+                None: {}
+            }
+        }
+        self.link.close()
+    }
+
+    fn handleAll(&self, $events own collections.Queue<wayland.Event>) void {
+        var listed = events
+        while listed.Len() > 0 {
+            match listed.Dequeue() {
+                Some(event): self.handle(event)
+                None: {}
+            }
+        }
+    }
+
+    fn handle(&self, event wayland.Event) void {
+        if self.link.absorb(event) return
+        const object = event.Object
+        if object == self.wmBase {
+            self.ping(event)
+            return
+        }
+        if object == self.xdgSurface {
+            self.configure(event)
+            return
+        }
+        if object == self.toplevel {
+            self.toplevelEvent(event)
+            return
+        }
+        if object == self.seat {
+            self.seatEvent(event)
+            return
+        }
+        if object == self.pointer && object != 0 {
+            self.pointerEvent(event)
+            return
+        }
+        if object == self.keyboard && object != 0 {
+            self.keyboardEvent(event)
+            return
+        }
+        self.released(event)
+    }
+
+    fn ping(&self, event wayland.Event) void {
+        if event.Opcode != 0 return
+        var args = wayland.ArgsOf(event)
+        const serial = args.U32()
+        if args.Short return
+        var pong = wayland.NewRequest(self.wmBase, 3)
+        pong.U32(serial)
+        self.link.send(&pong)
+    }
+
+    fn configure(&self, event wayland.Event) void {
+        if event.Opcode != 0 return
+        var args = wayland.ArgsOf(event)
+        const serial = args.U32()
+        if args.Short return
+        var ack = wayland.NewRequest(self.xdgSurface, 4)
+        ack.U32(serial)
+        self.link.send(&ack)
+        const width = self.pendingWidth
+        const height = self.pendingHeight
+        if width > 0 && height > 0 && (width != self.canvas.W || height != self.canvas.H) {
+            match NewCanvas(width, height) {
+                Ok(made): {
+                    self.canvas = made
+                    if self.hasFrame {
+                        const frameWidth = self.frameWidth
+                        const frameHeight = self.frameHeight
+                        const kept = copiedBytes(self.frame)
+                        self.canvas.Draw(kept, frameWidth, frameHeight)
+                    }
+                }
+                Err(reason): {}
+            }
+        }
+        self.configured = true
+        self.present()
+    }
+
+    fn toplevelEvent(&self, event wayland.Event) void {
+        if event.Opcode == 1 {
+            self.closed = true
+            return
+        }
+        if event.Opcode != 0 return
+        var args = wayland.ArgsOf(event)
+        const width = args.I32()
+        const height = args.I32()
+        if args.Short return
+        self.pendingWidth = i64.From(width)
+        self.pendingHeight = i64.From(height)
+    }
+
+    fn released(&self, event wayland.Event) void {
+        if event.Opcode != 0 || event.Object == 0 return
+        var matched = false
+        var count = self.buffers.Len()
+        while count > 0 {
+            count -= 1
+            match self.buffers.Dequeue() {
+                Some(found): {
+                    var entry = found
+                    if entry.id == event.Object {
+                        entry.busy = false
+                        matched = true
+                    }
+                    self.buffers.Enqueue($entry)
+                }
+                None: {}
+            }
+        }
+        if matched && self.dirty {
+            self.present()
+        }
+    }
+
+    fn freeBuffer(&self, &found windowBuffer) void {
+        self.link.sendEmpty(found.id, 0)
+        self.link.sendEmpty(found.pool, 1)
+        linux.CloseDescriptor(found.descriptor)
+    }
+
+    // Drops the free buffers of another size than the window's.
+    fn dropStale(&self) void {
+        const width = self.canvas.W
+        const height = self.canvas.H
+        var count = self.buffers.Len()
+        while count > 0 {
+            count -= 1
+            match self.buffers.Dequeue() {
+                Some(found): {
+                    var entry = found
+                    if bufferState(entry, width, height) == 2 {
+                        self.freeBuffer(&entry)
+                        continue
+                    }
+                    self.buffers.Enqueue($entry)
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn makeBuffer(&self) Option<own windowBuffer> {
+        const width = self.canvas.W
+        const height = self.canvas.H
+        const size = match u64.From(width * height * 4) {
+            Ok(found): found
+            Err(error): 0
+        }
+        const descriptor = linux.MemoryFile("sinty-screen", size) else {
+            return .None
+        }
+        const mapping = linux.Map(descriptor, 0, size, .ReadWrite) else {
+            linux.CloseDescriptor(descriptor)
+            return .None
+        }
+        const pool = self.link.NewId()
+        var made = wayland.NewRequest(self.shm, 0)
+        made.U32(pool)
+        made.I32(i32Of(size))
+        made.Pass(descriptor)
+        self.link.send(&made)
+        const id = self.link.NewId()
+        var buffer = wayland.NewRequest(pool, 0)
+        buffer.U32(id)
+        buffer.I32(0)
+        buffer.I32(i32Of(u64From(width)))
+        buffer.I32(i32Of(u64From(height)))
+        buffer.I32(i32Of(u64From(width * 4)))
+        buffer.U32(FormatXRGB8888())
+        self.link.send(&buffer)
+        .Some(own windowBuffer {
+            pool = pool
+            id = id
+            descriptor = descriptor
+            mapping = mapping
+            width = width
+            height = height
+            busy = false
+        })
+    }
+
+    // Copies the picture into a buffer the compositor is not reading,
+    // making one when there are fewer than two, and returns its id, or 0
+    // when every buffer is busy.
+    fn fill(&self, shown bytes.Bytes) u32 {
+        const width = self.canvas.W
+        const height = self.canvas.H
+        var id u32 = 0
+        var count = self.buffers.Len()
+        while count > 0 {
+            count -= 1
+            match self.buffers.Dequeue() {
+                Some(found): {
+                    var entry = found
+                    if id == 0 && bufferState(entry, width, height) == 1 {
+                        // A buffer the copy does not fit keeps its last picture.
+                        discard entry.mapping.Write(0, shown)
+                        entry.busy = true
+                        id = entry.id
+                    }
+                    self.buffers.Enqueue($entry)
+                }
+                None: {}
+            }
+        }
+        if id != 0 || self.buffers.Len() >= 2 return id
+        match self.makeBuffer() {
+            Some(made): {
+                var entry = made
+                // A buffer the copy does not fit keeps its last picture.
+                discard entry.mapping.Write(0, shown)
+                entry.busy = true
+                id = entry.id
+                self.buffers.Enqueue($entry)
+            }
+            None: {}
+        }
+        id
+    }
+
+    fn present(&self) void {
+        if !self.configured || self.closed {
+            self.dirty = true
+            return
+        }
+        self.dropStale()
+        const shown = self.canvas.Pixels()
+        const id = self.fill(shown)
+        if id == 0 {
+            self.dirty = true
+            return
+        }
+        self.dirty = false
+        var attach = wayland.NewRequest(self.surface, 1)
+        attach.U32(id)
+        attach.I32(0)
+        attach.I32(0)
+        self.link.send(&attach)
+        var damage = wayland.NewRequest(self.surface, 9)
+        damage.I32(0)
+        damage.I32(0)
+        damage.I32(i32Of(u64From(self.canvas.W)))
+        damage.I32(i32Of(u64From(self.canvas.H)))
+        self.link.send(&damage)
+        self.link.sendEmpty(self.surface, 6)
+    }
+
+    fn seatEvent(&self, event wayland.Event) void {
+        if event.Opcode != 0 return
+        var args = wayland.ArgsOf(event)
+        const capabilities = args.U32()
+        if args.Short return
+        if (capabilities & 1) == 0 && self.pointer != 0 {
+            self.pointer = 0
+        }
+        if (capabilities & 2) == 0 && self.keyboard != 0 {
+            self.keyboard = 0
+            self.pressed = collections.NewQueue<u32>()
+        }
+        if (capabilities & 1) != 0 && self.pointer == 0 {
+            self.pointer = self.link.NewId()
+            var request = wayland.NewRequest(self.seat, 0)
+            request.U32(self.pointer)
+            self.link.send(&request)
+        }
+        if (capabilities & 2) != 0 && self.keyboard == 0 {
+            self.keyboard = self.link.NewId()
+            var request = wayland.NewRequest(self.seat, 1)
+            request.U32(self.keyboard)
+            self.link.send(&request)
+        }
+    }
+
+    fn motion(&self) InputEvent {
+        var fit = self.canvas.FitFor(wideOf(self.frameWidth), wideOf(self.frameHeight))
+        if fit.W == 0 {
+            fit = Fit { X = 0 Y = 0 W = self.canvas.W H = self.canvas.H }
+        }
+        const nx = unitOf((self.px - reals.Of(fit.X)) / reals.Of(atLeastOne(fit.W - 1)))
+        const ny = unitOf((self.py - reals.Of(fit.Y)) / reals.Of(atLeastOne(fit.H - 1)))
+        InputEvent {
+            Kind = .Motion
+            Code = 0
+            Value = 0
+            X = sixteenOf(nx)
+            Y = sixteenOf(ny)
+        }
+    }
+
+    fn pointerEvent(&self, event wayland.Event) void {
+        var args = wayland.ArgsOf(event)
+        if event.Opcode == 0 {
+            const serial = args.U32()
+            discard args.U32()
+            const x = args.Fixed()
+            const y = args.Fixed()
+            if args.Short return
+            var cursor = wayland.NewRequest(self.pointer, 0)
+            cursor.U32(serial)
+            cursor.U32(0)
+            cursor.I32(0)
+            cursor.I32(0)
+            self.link.send(&cursor)
+            self.px = x
+            self.py = y
+            self.input.Enqueue(self.motion())
+            return
+        }
+        if event.Opcode == 2 {
+            discard args.U32()
+            const x = args.Fixed()
+            const y = args.Fixed()
+            if args.Short return
+            self.px = x
+            self.py = y
+            self.input.Enqueue(self.motion())
+            return
+        }
+        if event.Opcode == 3 {
+            discard args.U32()
+            discard args.U32()
+            const button = args.U32()
+            const state = args.I32()
+            if args.Short return
+            self.input.Enqueue(InputEvent {
+                Kind = .Button
+                Code = button
+                Value = state
+                X = 0
+                Y = 0
+            })
+            return
+        }
+        if event.Opcode == 4 {
+            self.axis(&args)
+        }
+    }
+
+    fn axis(&self, &args wayland.Args) void {
+        discard args.U32()
+        const axis = args.U32() & 1
+        const value = args.Fixed()
+        if args.Short return
+        var total = self.wheelVertical + value
+        if axis == 1 {
+            total = self.wheelHorizontal + value
+        }
+        const steps = reals.Whole(total / 10.0)
+        if steps != 0 {
+            total -= reals.Of(steps) * 10.0
+        }
+        if axis == 1 {
+            self.wheelHorizontal = total
+        } else {
+            self.wheelVertical = total
+        }
+        if steps == 0 return
+        self.input.Enqueue(InputEvent {
+            Kind = .Wheel
+            Code = axis
+            Value = clampedValue(steps)
+            X = 0
+            Y = 0
+        })
+    }
+
+    fn keyboardEvent(&self, event wayland.Event) void {
+        if event.Opcode == 2 {
+            var held = replace self.pressed with collections.NewQueue<u32>()
+            while held.Len() > 0 {
+                match held.Dequeue() {
+                    Some(code): self.input.Enqueue(InputEvent {
+                        Kind = .Key
+                        Code = code
+                        Value = 0
+                        X = 0
+                        Y = 0
+                    })
+                    None: {}
+                }
+            }
+            return
+        }
+        if event.Opcode != 3 return
+        var args = wayland.ArgsOf(event)
+        discard args.U32()
+        discard args.U32()
+        const code = args.U32()
+        const state = args.U32()
+        if args.Short return
+        const down = state == 1
+        self.forget(code)
+        var value i32 = 0
+        if down {
+            self.pressed.Enqueue(code)
+            value = 1
+        }
+        self.input.Enqueue(InputEvent {
+            Kind = .Key
+            Code = code
+            Value = value
+            X = 0
+            Y = 0
+        })
+    }
+
+    fn forget(&self, code u32) void {
+        var count = self.pressed.Len()
+        while count > 0 {
+            count -= 1
+            match self.pressed.Dequeue() {
+                Some(held): {
+                    if held != code {
+                        self.pressed.Enqueue(held)
+                    }
+                }
+                None: {}
+            }
+        }
+    }
+}
+
+// 0 for no buffer, 1 for a free one of the right size, 2 for a free one
+// of another size, 3 for one the compositor is reading.
+fn bufferState(found windowBuffer, width i64, height i64) u64 {
+    if found.busy return 3
+    if found.width != width || found.height != height return 2
+    1
+}
+
+fn u64From(value i64) u64 {
+    match u64.From(value) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn atLeastOne(value i64) i64 {
+    if value < 1 return 1
+    value
+}
+
+fn unitOf(value f64) f64 {
+    if value < 0.0 return 0.0
+    if value > 1.0 return 1.0
+    value
+}
+
+fn sixteenOf(unit f64) u16 {
+    match u16.From(reals.Whole(unit * 65535.0)) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+// Opens a window with a title and an app id at a size, and waits for
+// the compositor to take it.
+fn OpenWindow(
+    socket String,
+    title String,
+    appId String,
+    width i64,
+    height i64
+) Result<own WaylandWindow, String> {
+    const dialed = wlDial(socket) else reason {
+        return .Err(reason)
+    }
+    var link = dialed
+    const shm = link.bind("wl_shm", 1)
+    const compositor = link.bind("wl_compositor", 4)
+    const wmBase = link.bind("xdg_wm_base", 1)
+    const decorations = link.bind("zxdg_decoration_manager_v1", 1)
+    if shm == 0 || compositor == 0 || wmBase == 0 return .Err(WaylandNoWindow())
+    const seat = link.bind("wl_seat", 1)
+    const canvas = NewCanvas(width, height) else reason {
+        return .Err(reason)
+    }
+    const surface = link.NewId()
+    var made = wayland.NewRequest(compositor, 0)
+    made.U32(surface)
+    link.send(&made)
+    const xdgSurface = link.NewId()
+    var wrapped = wayland.NewRequest(wmBase, 2)
+    wrapped.U32(xdgSurface)
+    wrapped.U32(surface)
+    link.send(&wrapped)
+    const toplevel = link.NewId()
+    var role = wayland.NewRequest(xdgSurface, 1)
+    role.U32(toplevel)
+    link.send(&role)
+    var named = wayland.NewRequest(toplevel, 2)
+    named.Text(title)
+    link.send(&named)
+    var app = wayland.NewRequest(toplevel, 3)
+    app.Text(appId)
+    link.send(&app)
+    var least = wayland.NewRequest(toplevel, 8)
+    least.I32(320)
+    least.I32(180)
+    link.send(&least)
+    if decorations != 0 {
+        const decoration = link.NewId()
+        var asked = wayland.NewRequest(decorations, 1)
+        asked.U32(decoration)
+        asked.U32(toplevel)
+        link.send(&asked)
+        var mode = wayland.NewRequest(decoration, 1)
+        mode.U32(2)
+        link.send(&mode)
+    }
+    link.sendEmpty(surface, 6)
+    var window = own WaylandWindow {
+        link = link
+        shm = shm
+        compositor = compositor
+        wmBase = wmBase
+        seat = seat
+        surface = surface
+        xdgSurface = xdgSurface
+        toplevel = toplevel
+        pointer = 0
+        keyboard = 0
+        canvas = canvas
+        frame = bytes.FromText("")
+        hasFrame = false
+        frameWidth = 0
+        frameHeight = 0
+        pendingWidth = 0
+        pendingHeight = 0
+        configured = false
+        dirty = false
+        buffers = collections.NewQueue<own windowBuffer>()
+        pressed = collections.NewQueue<u32>()
+        px = 0.0
+        py = 0.0
+        wheelVertical = 0.0
+        wheelHorizontal = 0.0
+        closed = false
+        input = collections.NewQueue<InputEvent>()
+    }
+    const answered = window.link.roundtrip() else reason {
+        return .Err(reason)
+    }
+    window.handleAll($answered)
+    .Ok(window)
+}

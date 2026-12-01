@@ -1,0 +1,493 @@
+package sinty.core
+
+import linux
+import pixels
+import std.bytes
+import std.collections
+import std.env
+import std.text
+import texts
+import wayland
+
+// Says the compositor offers no screen capture or virtual input.
+fn WaylandMissing() String {
+    "the compositor does not offer screen capture or virtual input"
+}
+
+// Says the compositor could not copy the screen.
+fn WaylandFailed() String {
+    "the compositor could not copy the screen"
+}
+
+// Says the compositor offers no screen format of 32 bits a pixel.
+fn WaylandFormat() String {
+    "the compositor offers no 32-bit screen format"
+}
+
+// Returns the format of pixels stored blue, green, red, alpha.
+fn FormatARGB8888() u32 {
+    0
+}
+
+// Returns the format of pixels stored blue, green, red, unused.
+fn FormatXRGB8888() u32 {
+    1
+}
+
+// Returns the format of pixels stored red, green, blue, alpha.
+fn FormatABGR8888() u32 {
+    875708993
+}
+
+// Returns the format of pixels stored red, green, blue, unused.
+fn FormatXBGR8888() u32 {
+    875709016
+}
+
+fn formatRank(format u32) u64 {
+    if format == FormatXRGB8888() || format == FormatARGB8888() return 2
+    if format == FormatXBGR8888() || format == FormatABGR8888() return 1
+    0
+}
+
+// Finds the socket of the session's compositor: `WAYLAND_DISPLAY`, or
+// `wayland-0`, under `XDG_RUNTIME_DIR` unless it is a whole path.
+fn WaylandSocket() String {
+    var name = environmentValue("WAYLAND_DISPLAY")
+    if name == "" {
+        name = "wayland-0"
+    }
+    if text.StartsWith(name, "/") return name
+    const runtime = environmentValue("XDG_RUNTIME_DIR")
+    if runtime == "" return texts.CleanPath(name)
+    texts.CleanPath(runtime + "/" + name)
+}
+
+fn environmentValue(name String) String {
+    match env.Get(name) {
+        Ok(found): match found {
+            Some(value): text.Copy(value)
+            None: ""
+        }
+        Err(error): ""
+    }
+}
+
+// A screen captured from the compositor.
+struct WaylandFrame {
+    // Holds the width in pixels.
+    Width u32
+    // Holds the height in pixels.
+    Height u32
+    // Holds how many bytes a row takes.
+    Stride u64
+    // Holds the format of the pixels, always stored blue first.
+    Format u32
+    // Holds the pixels.
+    Pixels own bytes.Bytes
+}
+
+// What a capture came to: a frame, nothing when it waited for a change
+// that did not come, or why it failed.
+struct WaylandCaptured {
+    // Holds the frame, if one came.
+    Frame Option<own WaylandFrame>
+    // Holds why the capture failed, or nothing.
+    Failure String
+
+    // Takes the frame out, if one came.
+    fn TakeFrame(&self) Option<own WaylandFrame> {
+        replace self.Frame with .None
+    }
+}
+
+fn capturedFailure(reason String) own WaylandCaptured {
+    own WaylandCaptured { Frame = .None Failure = text.Copy(reason) }
+}
+
+fn capturedNothing() own WaylandCaptured {
+    own WaylandCaptured { Frame = .None Failure = "" }
+}
+
+fn capturedFrame($frame own WaylandFrame) own WaylandCaptured {
+    own WaylandCaptured { Frame = .Some(frame) Failure = "" }
+}
+
+fn nowMilliseconds() u64 {
+    linux.MonotonicMicroseconds() / 1000
+}
+
+// A connection to the compositor with the globals its registry
+// announced, the outputs among them in order.
+struct wlLink {
+    connection own wayland.Connection
+    poller own linux.Poller
+    registry u32
+    globals own wayland.Globals
+    outputs own collections.Queue<wayland.Global>
+    socket String
+    failure String
+    started u64
+
+    fn NewId(&self) u32 {
+        self.connection.NewId()
+    }
+
+    fn send(&self, &request wayland.Request) void {
+        match self.connection.Send(&request) {
+            Ok: {}
+            Err(error): {
+                if self.failure == "" {
+                    self.failure = "write unix @->" + self.socket + ": " +
+                        wayland.Describe(error)
+                }
+            }
+        }
+    }
+
+    fn sendEmpty(&self, object u32, opcode u16) void {
+        var request = wayland.NewRequest(object, opcode)
+        self.send(&request)
+    }
+
+    fn bind(&self, iface String, wanted u32) u32 {
+        match self.globals.Find(iface) {
+            Some(found): self.bindGlobal(found, wanted)
+            None: 0
+        }
+    }
+
+    fn bindGlobal(&self, found wayland.Global, wanted u32) u32 {
+        var version = found.Version
+        if wanted < version {
+            version = wanted
+        }
+        const id = self.NewId()
+        var request = wayland.NewRequest(self.registry, 0)
+        request.U32(found.Name)
+        request.Text(found.Interface)
+        request.U32(version)
+        request.U32(id)
+        self.send(&request)
+        id
+    }
+
+    fn version(&self, iface String) u32 {
+        match self.globals.Find(iface) {
+            Some(found): found.Version
+            None: 0
+        }
+    }
+
+    fn has(&self, iface String) bool {
+        match self.globals.Find(iface) {
+            Some(found): true
+            None: false
+        }
+    }
+
+    // Takes in what the registry announced; true when the event was its.
+    fn absorb(&self, event wayland.Event) bool {
+        if event.Object != self.registry return false
+        match wayland.GlobalOf(event, self.registry) {
+            Some(found): {
+                if found.Interface == "wl_output" {
+                    self.outputs.Enqueue(wayland.Global {
+                        Name = found.Name
+                        Interface = text.Copy(found.Interface)
+                        Version = found.Version
+                    })
+                }
+                self.globals.Add(found)
+            }
+            None: {}
+        }
+        true
+    }
+
+    fn firstOutput(&self) Option<wayland.Global> {
+        var found Option<wayland.Global> = .None
+        var count = self.outputs.Len()
+        while count > 0 {
+            count -= 1
+            match self.outputs.Dequeue() {
+                Some(entry): {
+                    if isNone(found) {
+                        found = .Some(wayland.Global {
+                            Name = entry.Name
+                            Interface = text.Copy(entry.Interface)
+                            Version = entry.Version
+                        })
+                    }
+                    self.outputs.Enqueue($entry)
+                }
+                None: {}
+            }
+        }
+        found
+    }
+
+    fn problem(&self, error wayland.Error) String {
+        match error {
+            Protocol: text.Copy(self.connection.Problem)
+            Closed: "EOF"
+            TimedOut: "read unix @->" + self.socket + ": i/o timeout"
+            _: "read unix @->" + self.socket + ": " + wayland.Describe(error)
+        }
+    }
+
+    // Reads the events the socket holds now.
+    fn read(&self) Result<own collections.Queue<wayland.Event>, String> {
+        match self.connection.Read() {
+            Ok(events): .Ok(events)
+            Err(error): .Err(self.problem(error))
+        }
+    }
+
+    // Waits for events until a moment on the monotonic clock, in
+    // milliseconds; 0 waits without limit.
+    fn await(&self, until u64) Result<own collections.Queue<wayland.Event>, String> {
+        var left i64 = 0 - 1
+        if until > 0 {
+            const now = nowMilliseconds()
+            if now >= until return .Err(self.problem(.TimedOut))
+            left = match i64.From(until - now) {
+                Ok(found): found
+                Err(error): 0
+            }
+        }
+        const ready = self.poller.Wait(left) else error {
+            return .Err(self.problem(.Failed))
+        }
+        if ready.TimedOut return .Err(self.problem(.TimedOut))
+        self.read()
+    }
+
+    // Has the compositor answer once it handled every request sent so
+    // far, at most five seconds, and returns the events that came.
+    fn roundtrip(&self) Result<own collections.Queue<wayland.Event>, String> {
+        match self.connection.Roundtrip(5000) {
+            Ok(events): .Ok(events)
+            Err(error): .Err(self.problem(error))
+        }
+    }
+
+    // Starts a sync whose answer comes as a `done` on the returned id.
+    fn sync(&self) u32 {
+        const callback = self.NewId()
+        var request = wayland.NewRequest(1, 0)
+        request.U32(callback)
+        self.send(&request)
+        callback
+    }
+
+    fn checked(&self) Result<void, String> {
+        if self.failure != "" return .Err(text.Copy(self.failure))
+        .Ok
+    }
+
+    fn now(self) u32 {
+        const spent = nowMilliseconds() - self.started
+        match u32.From(spent & 4294967295) {
+            Ok(found): found
+            Err(error): 0
+        }
+    }
+
+    fn close(&self) void {
+        self.connection = wayland.FromDescriptor(0 - 1)
+    }
+}
+
+// Connects to a compositor and reads its globals.
+fn wlDial(socket String) Result<own wlLink, String> {
+    const descriptor = linux.ConnectLocal(socket, 0) else error {
+        const reason = linux.ErrorText(linux.ErrorNumber(error))
+        return .Err("dial unix " + socket + ": connect: " + reason)
+    }
+    const poller = linux.NewPoller() else error {
+        linux.CloseDescriptor(descriptor)
+        return .Err(linux.Describe(error))
+    }
+    poller.Watch(descriptor, 1) else error {
+        linux.CloseDescriptor(descriptor)
+        return .Err(linux.Describe(error))
+    }
+    var connection = wayland.FromDescriptor(descriptor)
+    const registry = wayland.GetRegistry(&connection) else error {
+        return .Err("write unix @->" + socket + ": " + wayland.Describe(error))
+    }
+    var link = own wlLink {
+        connection = connection
+        poller = poller
+        registry = registry
+        globals = wayland.NewGlobals()
+        outputs = collections.NewQueue<wayland.Global>()
+        socket = text.Copy(socket)
+        failure = ""
+        started = nowMilliseconds()
+    }
+    const answered = link.roundtrip() else reason {
+        return .Err(reason)
+    }
+    var events = answered
+    while events.Len() > 0 {
+        match events.Dequeue() {
+            Some(event): {
+                discard link.absorb(event)
+            }
+            None: {}
+        }
+    }
+    .Ok(link)
+}
+
+fn u32Of(value u64) u32 {
+    match u32.From(value) {
+        Ok(found): found
+        Err(error): 4294967295
+    }
+}
+
+fn i32Of(value u64) i32 {
+    match i32.From(value) {
+        Ok(found): found
+        Err(error): 2147483647
+    }
+}
+
+// A buffer the compositor copies the screen into, kept while its size
+// and format stay the same.
+struct wlShm {
+    pool u32
+    buffer u32
+    descriptor i32
+    mapping Option<own linux.Mapping>
+    format u32
+    width u32
+    height u32
+    stride u64
+
+    fn release(&self, &link wlLink) void {
+        if self.buffer != 0 {
+            link.sendEmpty(self.buffer, 0)
+            link.sendEmpty(self.pool, 1)
+            self.buffer = 0
+            self.pool = 0
+        }
+        self.mapping = .None
+        if self.descriptor >= 0 {
+            linux.CloseDescriptor(self.descriptor)
+            self.descriptor = 0 - 1
+        }
+    }
+
+    fn ensure(
+        &self,
+        &link wlLink,
+        shm u32,
+        format u32,
+        width u32,
+        height u32,
+        stride u64
+    ) Result<void, String> {
+        if self.buffer != 0 && self.format == format && self.width == width &&
+            self.height == height && self.stride == stride {
+            return .Ok
+        }
+        self.release(&link)
+        const size = stride * u64.From(height)
+        const descriptor = linux.MemoryFile("sinty-cored", size) else error {
+            return .Err(linux.Describe(error))
+        }
+        const mapping = linux.Map(descriptor, 0, size, .ReadWrite) else error {
+            linux.CloseDescriptor(descriptor)
+            return .Err(linux.Describe(error))
+        }
+        self.descriptor = descriptor
+        self.mapping = .Some(mapping)
+        self.format = format
+        self.width = width
+        self.height = height
+        self.stride = stride
+        self.pool = link.NewId()
+        var pool = wayland.NewRequest(shm, 0)
+        pool.U32(self.pool)
+        pool.I32(i32Of(size))
+        pool.Pass(descriptor)
+        link.send(&pool)
+        self.buffer = link.NewId()
+        var made = wayland.NewRequest(self.pool, 0)
+        made.U32(self.buffer)
+        made.I32(0)
+        made.I32(i32Of(u64.From(width)))
+        made.I32(i32Of(u64.From(height)))
+        made.I32(i32Of(stride))
+        made.U32(format)
+        link.send(&made)
+        .Ok
+    }
+
+    // Copies the screen out, turned to pixels stored blue first.
+    fn take(&self) Result<own WaylandFrame, String> {
+        const size = self.stride * u64.From(self.height)
+        const taken = replace self.mapping with .None
+        const mapping = match taken {
+            Some(found): found
+            None: {
+                return .Err(WaylandFailed())
+            }
+        }
+        const read = mapping.Read(0, size)
+        self.mapping = .Some(mapping)
+        const copied = read else error {
+            return .Err(linux.Describe(error))
+        }
+        if formatRank(self.format) != 1 {
+            return .Ok(own WaylandFrame {
+                Width = self.width
+                Height = self.height
+                Stride = self.stride
+                Format = self.format
+                Pixels = copied
+            })
+        }
+        const width = self.width
+        const height = self.height
+        const stride = self.stride
+        const swapped = pixels.SwapRedBlue(copied, width, height, stride) else error {
+            return .Err(pixels.Describe(error))
+        }
+        var format = FormatXRGB8888()
+        if self.format == FormatABGR8888() {
+            format = FormatARGB8888()
+        }
+        .Ok(own WaylandFrame {
+            Width = self.width
+            Height = self.height
+            Stride = self.stride
+            Format = format
+            Pixels = swapped
+        })
+    }
+}
+
+fn noShm() own wlShm {
+    own wlShm {
+        pool = 0
+        buffer = 0
+        descriptor = 0 - 1
+        mapping = .None
+        format = 0
+        width = 0
+        height = 0
+        stride = 0
+    }
+}
+
+fn isNone(value Option<wayland.Global>) bool {
+    match value {
+        Some(found): false
+        None: true
+    }
+}
