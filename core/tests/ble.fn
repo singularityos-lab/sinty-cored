@@ -3,7 +3,6 @@ package sinty.core
 import busservice
 import dbus
 import std.bytes
-import std.text
 
 fn bleCall(path String, interface String, member String) own dbus.Message {
     var call = dbus.NewMethodCall("", path, interface, member)

@@ -1,9 +1,7 @@
 package sinty.core
 
-import gofiles
 import std.bytes
 import std.collections
-import std.format
 import std.fs
 import std.text
 import texts

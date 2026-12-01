@@ -1,6 +1,5 @@
 package sinty.core
 
-import gofiles
 import std.bytes
 import std.collections
 import std.format

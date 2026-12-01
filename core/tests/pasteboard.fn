@@ -4,7 +4,6 @@ import gofiles
 import std.bytes
 import std.collections
 import std.fs
-import std.text
 import texts
 
 // Two links joined back to back, each passing what it sends to the

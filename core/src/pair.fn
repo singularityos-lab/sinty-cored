@@ -6,7 +6,6 @@ import std.bytes
 import std.collections
 import std.format
 import std.text
-import texts
 
 fn msgHello() u64 {
     1

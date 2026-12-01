@@ -1,7 +1,6 @@
 package sinty.core
 
 import gofiles
-import gojson
 import linux
 import sintytpm
 import std.bytes
