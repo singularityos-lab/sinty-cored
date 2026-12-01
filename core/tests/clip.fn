@@ -1,0 +1,133 @@
+package sinty.core
+
+import std.bytes
+import texts
+
+fn goClip() String {
+    "00030018746578742f706c61696e3b636861727365743d7574662d380000000568656c6c6f" +
+        "0009696d6167652f706e67000000030001020009746578742f68746d6c00000000"
+}
+
+fn sampleClip() own ClipItems {
+    var items = NoClipItems()
+    items.Add(ClipText(), bytes.FromText("hello"))
+    const image = texts.FromHex("000102") else {
+        panic("hex")
+    }
+    items.Add("image/png", image)
+    items.Add("text/html", bytes.FromText(""))
+    items
+}
+
+fn listed(values String) texts.List {
+    texts.Fields(values)
+}
+
+fn wanted(wants ClipWants) String {
+    var out = ""
+    var index = 0
+    while index < wants.Read.Len() {
+        out += wants.Read.At(index) + ">" + wants.As.At(index) + " "
+        index += 1
+    }
+    out
+}
+
+test "things pack as the Go service packs them and read back the same" {
+    var items = sampleClip()
+    const packed = EncodeClip(&items) else reason {
+        panic(reason)
+    }
+    expect(texts.Hex(packed) == goClip())
+    const madeRead = DecodeClip(packed) else reason {
+        panic(reason)
+    }
+    var read = madeRead
+    const again = EncodeClip(&read) else reason {
+        panic(reason)
+    }
+    expect(texts.Hex(again) == goClip())
+    expect(texts.Join(ClipOffers(&items), " ") == "text/plain;charset=utf-8 text/plain " +
+        "UTF8_STRING STRING TEXT image/png text/html application/x-sinty-nearby")
+}
+
+test "damaged messages are refused" {
+    var items = NoClipItems()
+    items.Add(ClipText(), bytes.FromText("hello"))
+    const good = EncodeClip(&items) else reason {
+        panic(reason)
+    }
+    const size = lengthOf(good)
+    var cut u64 = 0
+    while cut < size {
+        const short = good.Slice(0, cut) else {
+            panic("slice")
+        }
+        match DecodeClip(short) {
+            Ok(found): panic("a truncated message was read")
+            Err(reason): expect(reason == "damaged clipboard message")
+        }
+        cut += 1
+    }
+    const zero = texts.FromHex("00") else {
+        panic("hex")
+    }
+    const longer = Joined(good, zero) else {
+        panic("join")
+    }
+    match DecodeClip(longer) {
+        Ok(found): panic("a trailing byte was read")
+        Err(reason): {}
+    }
+}
+
+test "text is read once and PNG is preferred" {
+    const some = listed("TEXT UTF8_STRING text/plain text/html image/jpeg application/x-gtk")
+    expect(wanted(ChooseClip(some)) ==
+        "text/plain>text/plain;charset=utf-8 text/html>text/html image/jpeg>image/jpeg ")
+    expect(wanted(ChooseClip(listed("image/jpeg image/png"))) == "image/png>image/png ")
+    var mine = NoClipItems()
+    mine.Add(ClipText(), bytes.FromText("x"))
+    expect(ChooseClip(ClipOffers(&mine)).Read.Len() == 0)
+}
+
+test "text is found under every alias and nothing else is made up" {
+    var items = NoClipItems()
+    items.Add(ClipText(), bytes.FromText("x"))
+    const aliases = ClipTextAliases()
+    var index = 0
+    while index < aliases.Len() {
+        match items.Find(aliases.At(index)) {
+            Some(found): expect(texts.Lossy(found) == "x")
+            None: panic("an alias was not served")
+        }
+        index += 1
+    }
+    match items.Find("image/png") {
+        Some(found): panic("a missing type was served")
+        None: {}
+    }
+}
+
+test "file addresses are listed once and rewritten in place" {
+    const list = "file:///home/a/x.pdf\r\nhttps://example.com/\r\nfile:///home/a/Photos\r\n"
+    const copied = "copy\nfile:///home/a/x.pdf\nfile:///home/a/Photos"
+    var items = NoClipItems()
+    items.Add(ClipURIList(), bytes.FromText(list))
+    items.Add(ClipGnomeCopied(), bytes.FromText(copied))
+    expect(texts.Join(ClipFileURIs(&items), " ") == "file:///home/a/x.pdf file:///home/a/Photos")
+    var from = texts.NewList()
+    from.Append("file:///home/a/x.pdf")
+    var to = texts.NewList()
+    to.Append("file:///home/b/in/x.pdf")
+    const mapping = ClipMapping { From = from To = to }
+    const one = RewriteClip(bytes.FromText(list), mapping) else reason {
+        panic(reason)
+    }
+    expect(texts.Lossy(one) ==
+        "file:///home/b/in/x.pdf\r\nhttps://example.com/\r\nfile:///home/a/Photos\r\n")
+    const other = RewriteClip(bytes.FromText(copied), mapping) else reason {
+        panic(reason)
+    }
+    expect(texts.Lossy(other) == "copy\nfile:///home/b/in/x.pdf\nfile:///home/a/Photos")
+}

@@ -1,0 +1,430 @@
+package sinty.core
+
+import std.bytes
+import std.collections
+import std.text
+import texts
+
+// Names the type a Core puts on what it sets on a clipboard, so that it
+// does not read its own selection back.
+fn ClipMarker() String {
+    "application/x-sinty-nearby"
+}
+
+// Names the type text travels as.
+fn ClipText() String {
+    "text/plain;charset=utf-8"
+}
+
+// Names the type a list of addresses travels as.
+fn ClipURIList() String {
+    "text/uri-list"
+}
+
+// Names the type GNOME file managers copy files as.
+fn ClipGnomeCopied() String {
+    "x-special/gnome-copied-files"
+}
+
+// Returns the most bytes one item may hold.
+fn ClipMaxItem() u64 {
+    16777216
+}
+
+// Returns the most bytes a whole clipboard may hold.
+fn ClipMaxTotal() u64 {
+    25165824
+}
+
+// Lists the types text is offered under, the one it travels as first.
+fn ClipTextAliases() texts.List {
+    var out = texts.NewList()
+    out.Append(ClipText())
+    out.Append("text/plain")
+    out.Append("UTF8_STRING")
+    out.Append("STRING")
+    out.Append("TEXT")
+    out
+}
+
+fn clipKept() texts.List {
+    var out = texts.NewList()
+    out.Append("text/html")
+    out.Append(ClipURIList())
+    out.Append(ClipGnomeCopied())
+    out.Append("image/png")
+    out
+}
+
+fn damagedClip() String {
+    "damaged clipboard message"
+}
+
+// One thing on a clipboard: its type and its bytes.
+struct ClipItem {
+    // Holds the type.
+    Mime String
+    // Holds the bytes.
+    Data own bytes.Bytes
+}
+
+// The things on a clipboard, in order.
+struct ClipItems {
+    items own collections.Queue<ClipItem>
+
+    // Counts the things.
+    fn Len(self) i32 {
+        self.items.Len()
+    }
+
+    // Adds a copy of a thing at the end.
+    fn Add(&self, mime String, data bytes.Bytes) void {
+        self.items.Enqueue(ClipItem { Mime = text.Copy(mime) Data = copiedBytes(data) })
+    }
+
+    // Lists the types, in order.
+    fn Mimes(&self) texts.List {
+        var out = texts.NewList()
+        var count = self.items.Len()
+        while count > 0 {
+            count -= 1
+            const next = self.items.Dequeue()
+            match next {
+                Some(item): {
+                    out.Append(text.Copy(item.Mime))
+                    self.items.Enqueue($item)
+                }
+                None: {}
+            }
+        }
+        out
+    }
+
+    // Returns a copy of the bytes of the first thing of a type; text is
+    // found under any of its aliases.
+    fn Find(&self, mime String) Option<own bytes.Bytes> {
+        var wanted = text.Copy(mime)
+        if ClipTextAliases().Contains(mime) {
+            wanted = ClipText()
+        }
+        var found = bytes.FromText("")
+        var have = false
+        var count = self.items.Len()
+        while count > 0 {
+            count -= 1
+            const next = self.items.Dequeue()
+            match next {
+                Some(item): {
+                    if item.Mime == wanted && !have {
+                        found = copiedBytes(item.Data)
+                        have = true
+                    }
+                    self.items.Enqueue($item)
+                }
+                None: {}
+            }
+        }
+        if !have return .None
+        .Some(found)
+    }
+
+    // Returns a copy of every thing, in order, for one pass that takes
+    // them.
+    fn Taken(&self) own collections.Queue<ClipItem> {
+        var out = collections.NewQueue<ClipItem>()
+        var count = self.items.Len()
+        while count > 0 {
+            count -= 1
+            const next = self.items.Dequeue()
+            match next {
+                Some(item): {
+                    out.Enqueue(ClipItem {
+                        Mime = text.Copy(item.Mime)
+                        Data = copiedBytes(item.Data)
+                    })
+                    self.items.Enqueue($item)
+                }
+                None: {}
+            }
+        }
+        out
+    }
+}
+
+// Makes an empty clipboard.
+fn NoClipItems() own ClipItems {
+    own ClipItems { items = collections.NewQueue<ClipItem>() }
+}
+
+// The types to read from a clipboard and the type each travels as.
+struct ClipWants {
+    // Holds the types to read, in order.
+    Read texts.List
+    // Holds the type each travels as.
+    As texts.List
+}
+
+fn firstImage(offered texts.List) Option<String> {
+    var index = 0
+    while index < offered.Len() {
+        if text.StartsWith(offered.At(index), "image/") {
+            return .Some(text.Copy(offered.At(index)))
+        }
+        index += 1
+    }
+    .None
+}
+
+// Picks what to read from the types a clipboard offers: text once, the
+// rich types worth keeping, and one image. A clipboard a Core set is not
+// read at all.
+fn ChooseClip(offered texts.List) ClipWants {
+    var out = ClipWants { Read = texts.NewList() As = texts.NewList() }
+    if offered.Contains(ClipMarker()) return out
+    const aliases = ClipTextAliases()
+    var index = 0
+    while index < aliases.Len() {
+        if offered.Contains(aliases.At(index)) {
+            out.Read.Append(text.Copy(aliases.At(index)))
+            out.As.Append(ClipText())
+            break
+        }
+        index += 1
+    }
+    var image = false
+    const kept = clipKept()
+    index = 0
+    while index < kept.Len() {
+        if offered.Contains(kept.At(index)) {
+            out.Read.Append(text.Copy(kept.At(index)))
+            out.As.Append(text.Copy(kept.At(index)))
+            image = image || text.StartsWith(kept.At(index), "image/")
+        }
+        index += 1
+    }
+    if image return out
+    match firstImage(offered) {
+        Some(found): {
+            out.Read.Append(text.Copy(found))
+            out.As.Append($found)
+        }
+        None: {}
+    }
+    out
+}
+
+// Lists the types a clipboard set from these things offers: text under
+// all its aliases, and the marker last.
+fn ClipOffers(&items ClipItems) texts.List {
+    var out = texts.NewList()
+    const mimes = items.Mimes()
+    var index = 0
+    while index < mimes.Len() {
+        if mimes.At(index) == ClipText() {
+            const aliases = ClipTextAliases()
+            var alias = 0
+            while alias < aliases.Len() {
+                out.Append(text.Copy(aliases.At(alias)))
+                alias += 1
+            }
+            index += 1
+            continue
+        }
+        out.Append(text.Copy(mimes.At(index)))
+        index += 1
+    }
+    out.Append(ClipMarker())
+    out
+}
+
+// Packs things for the wire: their count, then each type and its bytes,
+// with big-endian lengths.
+fn EncodeClip(&items ClipItems) Result<own bytes.Bytes, String> {
+    var taken = items.Taken()
+    const made = bytes.NewBuilder(4294967296) else {
+        return .Err("out of memory")
+    }
+    var out = made
+    const count = u64.From(taken.Len()) else {
+        return .Err("out of memory")
+    }
+    putBig16(&out, count) else reason {
+        return .Err(reason)
+    }
+    while true {
+        const next = taken.Dequeue()
+        const item = match next {
+            Some(found): found
+            None: {
+                break
+            }
+        }
+        putBig16(&out, text.ByteLen(item.Mime)) else reason {
+            return .Err(reason)
+        }
+        out.Write(bytes.FromText(item.Mime)) else {
+            return .Err("out of memory")
+        }
+        putBig32(&out, lengthOf(item.Data)) else {
+            return .Err("out of memory")
+        }
+        out.Write(item.Data) else {
+            return .Err("out of memory")
+        }
+    }
+    const finished = out.Finish() else {
+        return .Err("out of memory")
+    }
+    .Ok(finished)
+}
+
+// Reads things from the wire; anything short, long or left over makes
+// the whole message damaged.
+fn DecodeClip(data bytes.Bytes) Result<own ClipItems, String> {
+    const size = lengthOf(data)
+    if size < 2 return .Err(damagedClip())
+    const count = big16At(data, 0)
+    var at u64 = 2
+    var out = NoClipItems()
+    var index u64 = 0
+    while index < count {
+        index += 1
+        if size - at < 2 return .Err(damagedClip())
+        const mimeSize = big16At(data, at)
+        at += 2
+        if mimeSize == 0 || size - at < mimeSize + 4 return .Err(damagedClip())
+        const mimeBytes = data.Slice(at, at + mimeSize) else {
+            return .Err(damagedClip())
+        }
+        at += mimeSize
+        const dataSize = big32At(data, at)
+        at += 4
+        if dataSize > ClipMaxItem() || size - at < dataSize return .Err(damagedClip())
+        const carried = data.Slice(at, at + dataSize) else {
+            return .Err(damagedClip())
+        }
+        at += dataSize
+        out.Add(texts.Lossy(mimeBytes), carried)
+    }
+    if at != size return .Err(damagedClip())
+    .Ok(out)
+}
+
+fn withoutCarriage(line String) String {
+    var end = text.ByteLen(line)
+    while end > 0 && texts.ByteAt(line, end - 1) == 13 {
+        end -= 1
+    }
+    texts.Slice(line, 0, end)
+}
+
+// Lists the file addresses in the address lists on a clipboard, once
+// each, in order.
+fn ClipFileURIs(&items ClipItems) texts.List {
+    var out = texts.NewList()
+    var taken = items.Taken()
+    while true {
+        const next = taken.Dequeue()
+        const item = match next {
+            Some(found): found
+            None: {
+                break
+            }
+        }
+        if item.Mime != ClipURIList() && item.Mime != ClipGnomeCopied() continue
+        const lines = texts.Split(texts.Lossy(item.Data), 10)
+        var index = 0
+        while index < lines.Len() {
+            const line = withoutCarriage(lines.At(index))
+            index += 1
+            if text.StartsWith(line, "file:") && !out.Contains(line) {
+                out.Append($line)
+            }
+        }
+    }
+    out
+}
+
+// Pairs of addresses: each one in From is written as the one at the same
+// place in To.
+struct ClipMapping {
+    // Holds the addresses to replace.
+    From texts.List
+    // Holds what replaces each.
+    To texts.List
+}
+
+fn byteIn(data bytes.Bytes, at u64) u64 {
+    const value = data.At(at) else {
+        return 256
+    }
+    value
+}
+
+fn mappedTo(mapping ClipMapping, line bytes.Bytes) Option<String> {
+    const written = line.Text() else {
+        return .None
+    }
+    const at = mapping.From.Find(written)
+    if at < 0 return .None
+    .Some(text.Copy(mapping.To.At(at)))
+}
+
+// Rewrites the lines of an address list that are in the mapping, keeping
+// their line ends.
+fn RewriteClip(data bytes.Bytes, mapping ClipMapping) Result<own bytes.Bytes, String> {
+    const size = lengthOf(data)
+    const made = bytes.NewBuilder(4294967296) else {
+        return .Err("out of memory")
+    }
+    var out = made
+    var start u64 = 0
+    var index u64 = 0
+    while index <= size {
+        var end = index == size
+        if !end {
+            const value = data.At(index) else {
+                return .Err("out of memory")
+            }
+            end = value == 10
+        }
+        if !end {
+            index += 1
+            continue
+        }
+        var trimmed = index
+        while trimmed > start && byteIn(data, trimmed - 1) == 13 {
+            trimmed -= 1
+        }
+        const head = data.Slice(start, trimmed) else {
+            return .Err("out of memory")
+        }
+        const tail = data.Slice(trimmed, index) else {
+            return .Err("out of memory")
+        }
+        var line = copiedBytes(head)
+        match mappedTo(mapping, head) {
+            Some(to): {
+                line = bytes.FromText(to)
+            }
+            None: {}
+        }
+        out.Write(line) else {
+            return .Err("out of memory")
+        }
+        out.Write(tail) else {
+            return .Err("out of memory")
+        }
+        if index < size {
+            out.WriteByte(10) else {
+                return .Err("out of memory")
+            }
+        }
+        index += 1
+        start = index
+    }
+    const finished = out.Finish() else {
+        return .Err("out of memory")
+    }
+    .Ok(finished)
+}
