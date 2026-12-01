@@ -1,0 +1,608 @@
+package sinty.core
+
+import crypto
+import gofiles
+import gojson
+import linux
+import recoverycode
+import sintytpm
+import std.bytes
+import std.text
+import texts
+
+fn backupMagic() String {
+    "SINTYCOREBACKUP1\n"
+}
+
+fn backupSaltSize() u64 {
+    16
+}
+
+fn backupLimit() u64 {
+    1048576
+}
+
+// Why the identity could not be kept or a backup not read.
+enum VaultError {
+    // The TPM no longer opens the identity it sealed; the detail says how
+    // it refused, or nothing when no TPM was given.
+    SealBroken(detail String)
+    // The file is not a backup of a Core.
+    NotBackup
+    // The recovery code does not open the backup, or the backup was
+    // changed.
+    WrongCode
+    // Anything else, in words.
+    Failed(reason String)
+}
+
+// Says in words what went wrong, as the Go original says it.
+fn DescribeVault(error VaultError) String {
+    match error {
+        SealBroken(detail): {
+            if detail == "" return "the TPM no longer opens the Core identity"
+            "the TPM no longer opens the Core identity: " + detail
+        }
+        NotBackup: "not a Sinty Core backup"
+        WrongCode: "wrong recovery code"
+        Failed(reason): text.Copy(reason)
+    }
+}
+
+// Tells whether the TPM no longer opens the identity.
+fn SealIsBroken(error VaultError) bool {
+    match error {
+        SealBroken(detail): true
+        _: false
+    }
+}
+
+fn pathIn(directory String, name String) String {
+    var parts = texts.NewList()
+    parts.Append(text.Copy(directory))
+    parts.Append(text.Copy(name))
+    texts.JoinPath(parts)
+}
+
+fn directoryOf(path String) String {
+    var end = text.ByteLen(path)
+    while end > 0 && texts.ByteAt(path, end - 1) != 47 {
+        end -= 1
+    }
+    if end == 0 return "."
+    texts.CleanPath(texts.Slice(path, 0, end))
+}
+
+fn exists(path String) bool {
+    match linux.Status(path) {
+        Ok(found): true
+        Err(error): false
+    }
+}
+
+fn readWhole(path String) Result<own bytes.Bytes, linux.Error> {
+    linux.ReadRange(path, 0, linux.MaxRange())
+}
+
+fn isMissing(error linux.Error) bool {
+    match error {
+        NotFound: true
+        _: false
+    }
+}
+
+// Writes a file with mode 0600 as path.new, synced, then renamed over the
+// path, making its directory first.
+fn writeAtomic(path String, data bytes.Bytes) Result<void, String> {
+    gofiles.MakeAll(directoryOf(path), 448) else reason {
+        return .Err(reason)
+    }
+    const fresh = path + ".new"
+    const flags = linux.WriteOnlyFlag() | linux.CreateFlag() |
+        linux.TruncateFlag()
+    const descriptor = linux.OpenFile(fresh, flags, 384) else error {
+        return .Err(gofiles.PathFailure("open", fresh, error))
+    }
+    var rest = copiedBytes(data)
+    while lengthOf(rest) > 0 {
+        const written = linux.WriteSome(descriptor, rest) else error {
+            linux.CloseDescriptor(descriptor)
+            return .Err(gofiles.PathFailure("write", fresh, error))
+        }
+        const left = rest.Slice(written, lengthOf(rest)) else {
+            linux.CloseDescriptor(descriptor)
+            return .Err("write " + fresh + ": invalid argument")
+        }
+        rest = left
+    }
+    linux.SyncDescriptor(descriptor) else error {
+        linux.CloseDescriptor(descriptor)
+        return .Err(gofiles.PathFailure("sync", fresh, error))
+    }
+    linux.CloseDescriptor(descriptor)
+    linux.Rename(fresh, path) else error {
+        return .Err(
+            "rename " + fresh + " " + path + ": " +
+            linux.ErrorText(linux.ErrorNumber(error))
+        )
+    }
+    .Ok
+}
+
+fn zeros(count u64) own bytes.Bytes {
+    var hex = ""
+    var index u64 = 0
+    while index < count {
+        hex += "00"
+        index += 1
+    }
+    const made = texts.FromHex(hex) else {
+        return bytes.FromText("")
+    }
+    made
+}
+
+// Overwrites a regular file with zeros, then removes it.
+fn wipe(path String) void {
+    match linux.Status(path) {
+        Ok(found): {
+            if found.IsRegular() {
+                // The file is removed below whether or not it was zeroed.
+                discard gofiles.WriteFileMode(path, zeros(found.Size), 384)
+            }
+        }
+        Err(error): {}
+    }
+    // A file that is already gone is what removing wants.
+    discard linux.RemovePath(path)
+}
+
+fn sealedDocument(sealed sintytpm.Sealed) own bytes.Bytes {
+    var writer = gojson.NewWriter()
+    writer.Open()
+    writer.Key("pub")
+    writer.Bytes(sealed.Public)
+    writer.Key("priv")
+    writer.Bytes(sealed.Private)
+    writer.Close()
+    compact(&writer)
+}
+
+// Why reading a sealed identity failed.
+enum unsealed {
+    // The file is not there.
+    Missing
+    // The file could not be read; the text says why.
+    Unread(reason String)
+    // The TPM did not open it.
+    Broken(detail String)
+}
+
+// Where the Core identity is kept: sealed in the TPM when there is one,
+// in a file of mode 0600 when there is not. A sealed identity the TPM no
+// longer opens is set aside as lost, so it can be reclaimed should the
+// TPM come back.
+struct Store {
+    // Names the state directory.
+    Dir String
+    tpm own sintytpm.TPM
+    hasTPM bool
+
+    fn plain(self) String {
+        pathIn(self.Dir, "identity")
+    }
+
+    fn sealed(self) String {
+        pathIn(self.Dir, "identity.sealed")
+    }
+
+    fn lost(self) String {
+        pathIn(self.Dir, "identity.sealed.lost")
+    }
+
+    // Tells whether a sealed identity was set aside as lost.
+    fn Lost(self) bool {
+        exists(self.lost())
+    }
+
+    fn unseal(&self, path String) Result<own bytes.Bytes, unsealed> {
+        const data = readWhole(path) else error {
+            if isMissing(error) return .Err(.Missing)
+            return .Err(.Unread(gofiles.PathFailure("open", path, error)))
+        }
+        if !self.hasTPM return .Err(.Broken(""))
+        const read = DecodeFields(data, "vault.sealed", "", "pub priv", "") else r {
+            return .Err(.Broken(r))
+        }
+        const opened = self.tpm.Unseal("", read.Bytes("pub"), read.Bytes("priv"))
+        const seed = match opened {
+            Ok(found): found
+            Err(error): {
+                return .Err(.Broken(sintytpm.DescribeTPM(error)))
+            }
+        }
+        if lengthOf(seed) != 32 return .Err(.Broken("<nil>"))
+        .Ok(seed)
+    }
+
+    // Moves a lost identity back when the TPM opens it again, and tells
+    // whether it did.
+    fn Reclaim(&self) bool {
+        if !self.Lost() return false
+        match self.unseal(self.lost()) {
+            Ok(seed): {}
+            Err(problem): {
+                return false
+            }
+        }
+        match linux.Rename(self.lost(), self.sealed()) {
+            Ok: true
+            Err(error): false
+        }
+    }
+
+    // Sets the sealed identity aside as lost and loads, or makes, another.
+    fn Recover(&self) Result<own Kept, VaultError> {
+        linux.Rename(self.sealed(), self.lost()) else error {
+            return .Err(
+                .Failed(
+                    "rename " + self.sealed() + " " + self.lost() + ": " +
+                    linux.ErrorText(linux.ErrorNumber(error))
+                )
+            )
+        }
+        self.Load()
+    }
+
+    // Keeps a restored seed as the identity, forgetting a lost one, and
+    // tells whether it is sealed.
+    fn Adopt(&self, seed bytes.Bytes) Result<bool, VaultError> {
+        const sealed = self.Save(seed) else error {
+            return .Err(error)
+        }
+        // A lost identity that is not there needs no forgetting.
+        discard linux.RemovePath(self.lost())
+        .Ok(sealed)
+    }
+
+    // Loads the identity: the sealed one, else the file, else a new one,
+    // and keeps it sealed when the TPM takes it.
+    fn Load(&self) Result<own Kept, VaultError> {
+        match self.unseal(self.sealed()) {
+            Ok(seed): {
+                const made = IdentityOf(seed) else reason {
+                    return .Err(.Failed(reason))
+                }
+                return .Ok(own Kept { Identity = made Sealed = true })
+            }
+            Err(problem): match problem {
+                Missing: {}
+                Unread(reason): {
+                    return .Err(.Failed(reason))
+                }
+                Broken(detail): {
+                    return .Err(.SealBroken(detail))
+                }
+            }
+        }
+        var seed = bytes.FromText("")
+        match readWhole(self.plain()) {
+            Ok(data): {
+                seed = data
+            }
+            Err(error): {
+                if !isMissing(error) {
+                    return .Err(
+                        .Failed(gofiles.PathFailure("open", self.plain(), error))
+                    )
+                }
+            }
+        }
+        if lengthOf(seed) != 32 {
+            const fresh = crypto.Random(32) else error {
+                return .Err(.Failed(crypto.Describe(error)))
+            }
+            seed = fresh
+        }
+        const sealed = self.Save(seed) else error {
+            return .Err(error)
+        }
+        const made = IdentityOf(seed) else reason {
+            return .Err(.Failed(reason))
+        }
+        .Ok(own Kept { Identity = made Sealed = sealed })
+    }
+
+    // Keeps a seed sealed in the TPM, wiping the file, or in the file when
+    // the TPM will not take it; tells whether it is sealed.
+    fn Save(&self, seed bytes.Bytes) Result<bool, VaultError> {
+        if lengthOf(seed) != 32 {
+            return .Err(.Failed("an identity seed is 32 bytes"))
+        }
+        if self.hasTPM {
+            match self.tpm.Seal(seed, "") {
+                Ok(sealed): {
+                    writeAtomic(self.sealed(), sealedDocument(sealed)) else r {
+                        return .Err(.Failed(r))
+                    }
+                    wipe(self.plain())
+                    return .Ok(true)
+                }
+                Err(error): {}
+            }
+        }
+        writeAtomic(self.plain(), seed) else reason {
+            return .Err(.Failed(reason))
+        }
+        // A sealed copy that is not there needs no removing.
+        discard linux.RemovePath(self.sealed())
+        .Ok(false)
+    }
+}
+
+// The identity Load found and whether it is sealed in the TPM.
+struct Kept {
+    // Holds the identity.
+    Identity own Identity
+    // Tells that the TPM holds it.
+    Sealed bool
+}
+
+// Keeps the identity in a directory, sealed by a TPM.
+fn NewStore(directory String, $tpm own sintytpm.TPM) own Store {
+    own Store { Dir = text.Copy(directory) tpm = tpm hasTPM = true }
+}
+
+// Keeps the identity in a directory, in a file only.
+fn NewPlainStore(directory String) own Store {
+    const none = sintytpm.NewNoTPM()
+    own Store { Dir = text.Copy(directory) tpm = none hasTPM = false }
+}
+
+// What a backup holds: the identity, the Core's name, the screens it
+// trusts, by id, and when it was made.
+struct Contents {
+    // Holds the 32-byte seed of the identity.
+    Seed own bytes.Bytes
+    // Holds the name of the Core.
+    Name String
+    // Lists the ids of the trusted screens.
+    ScreenIDs texts.List
+    // Lists their names, beside the ids.
+    ScreenNames texts.List
+    // Tells that the screens were Go's nil map, written as null.
+    ScreensNull bool
+    // Holds when the backup was made.
+    Created gojson.Time
+
+    // Returns the identity the seed grows.
+    fn Identity(self) Result<own Identity, String> {
+        IdentityOf(self.Seed)
+    }
+
+    fn document(self) own bytes.Bytes {
+        var writer = gojson.NewWriter()
+        writer.Open()
+        writer.Key("seed")
+        writer.Bytes(self.Seed)
+        writer.Key("name")
+        writer.Text(self.Name)
+        writer.Key("screens")
+        if self.ScreensNull {
+            writer.Null()
+        } else {
+            writer.Open()
+            const order = self.ScreenIDs.Sorted()
+            var index = 0
+            while index < order.Len() {
+                const at = self.ScreenIDs.Find(order.At(index))
+                writer.Key(order.At(index))
+                writer.Text(self.ScreenNames.At(at))
+                index += 1
+            }
+            writer.Close()
+        }
+        writer.Key("created")
+        writer.Time(self.Created)
+        writer.Close()
+        compact(&writer)
+    }
+}
+
+// What Backup made: the recovery code and the sealed backup.
+struct Backed {
+    // Holds the recovery code that opens it.
+    Code String
+    // Holds the backup.
+    Data own bytes.Bytes
+}
+
+fn backupKey(code String, salt bytes.Bytes) Result<own bytes.Bytes, String> {
+    const label = bytes.FromText("sinty-core backup v1")
+    const key = crypto.Hkdf(recoverycode.Normalize(code), salt, label, 32) else e {
+        return .Err(crypto.Describe(e))
+    }
+    .Ok(key)
+}
+
+// Seals what a backup holds under a new recovery code.
+fn Backup(contents Contents) Result<own Backed, String> {
+    if lengthOf(contents.Seed) != 32 {
+        return .Err("an identity seed is 32 bytes")
+    }
+    const code = recoverycode.New() else error {
+        return .Err(recoverycode.Describe(error))
+    }
+    const head = crypto.Random(backupSaltSize() + 12) else error {
+        return .Err(crypto.Describe(error))
+    }
+    const salt = head.Slice(0, backupSaltSize()) else {
+        return .Err("out of memory")
+    }
+    const nonce = head.Slice(backupSaltSize(), lengthOf(head)) else {
+        return .Err("out of memory")
+    }
+    const key = backupKey(code, salt) else reason {
+        return .Err(reason)
+    }
+    const magic = bytes.FromText(backupMagic())
+    const sealed = crypto.SealGCM(key, nonce, contents.document(), magic) else e {
+        return .Err(crypto.Describe(e))
+    }
+    const body = Joined(head, sealed) else {
+        return .Err("out of memory")
+    }
+    const data = Joined(magic, body) else {
+        return .Err("out of memory")
+    }
+    .Ok(own Backed { Code = code Data = data })
+}
+
+// Opens a backup with its recovery code, typed in any case and with or
+// without spaces and dashes. Only the first MiB is read, as Go reads it.
+fn Restore(given bytes.Bytes, code String) Result<own Contents, VaultError> {
+    var data = copiedBytes(given)
+    if lengthOf(data) > backupLimit() {
+        const cut = given.Slice(0, backupLimit()) else {
+            return .Err(.NotBackup)
+        }
+        data = cut
+    }
+    const magicSize = text.ByteLen(backupMagic())
+    if lengthOf(data) < magicSize + backupSaltSize() + 12 + 16 {
+        return .Err(.NotBackup)
+    }
+    const prefix = data.Slice(0, magicSize) else {
+        return .Err(.NotBackup)
+    }
+    if texts.Lossy(prefix) != backupMagic() return .Err(.NotBackup)
+    const nonceEnd = magicSize + backupSaltSize() + 12
+    const salt = data.Slice(magicSize, magicSize + backupSaltSize()) else {
+        return .Err(.NotBackup)
+    }
+    const nonce = data.Slice(magicSize + backupSaltSize(), nonceEnd) else {
+        return .Err(.NotBackup)
+    }
+    const sealed = data.Slice(nonceEnd, lengthOf(data)) else {
+        return .Err(.NotBackup)
+    }
+    const key = backupKey(code, salt) else reason {
+        return .Err(.Failed(reason))
+    }
+    const plain = crypto.OpenGCM(key, nonce, sealed, prefix) else {
+        return .Err(.WrongCode)
+    }
+    const read = contentsOf(plain) else {
+        return .Err(.NotBackup)
+    }
+    if lengthOf(read.Seed) != 32 return .Err(.NotBackup)
+    .Ok(read)
+}
+
+fn contentsOf(plain bytes.Bytes) Result<own Contents, String> {
+    const made = gojson.NewDecoder(plain) else reason {
+        return .Err(reason)
+    }
+    var decoder = made
+    var read = own Contents {
+        Seed = bytes.FromText("")
+        Name = ""
+        ScreenIDs = texts.NewList()
+        ScreenNames = texts.NewList()
+        ScreensNull = true
+        Created = gojson.ZeroTime()
+    }
+    const opened = decoder.Object(decoder.Root(), gojson.Top("vault.Contents"))
+    var members = match opened {
+        Some(found): found
+        None: {
+            return .Err("not an object")
+        }
+    }
+    while members.Next(decoder) {
+        if gojson.Named(members.Key, "seed") {
+            if decoder.IsNull(members.Value) {
+                read.Seed = bytes.FromText("")
+                continue
+            }
+            const into = gojson.Field("Contents", "seed", "[]uint8")
+            match decoder.Bytes(members.Value, into) {
+                Some(value): {
+                    read.Seed = value
+                }
+                None: {}
+            }
+            continue
+        }
+        if gojson.Named(members.Key, "name") {
+            const into = gojson.Field("Contents", "name", "string")
+            match decoder.Text(members.Value, into) {
+                Some(value): {
+                    read.Name = value
+                }
+                None: {}
+            }
+            continue
+        }
+        if gojson.Named(members.Key, "screens") {
+            readScreens(&decoder, members.Value, &read)
+            continue
+        }
+        if gojson.Named(members.Key, "created") {
+            const moment = decoder.Time(members.Value) else reason {
+                return .Err(reason)
+            }
+            match moment {
+                Some(found): {
+                    read.Created = found
+                }
+                None: {}
+            }
+        }
+    }
+    decoder.Finish() else problem {
+        return .Err(problem)
+    }
+    .Ok(read)
+}
+
+fn readScreens(&decoder gojson.Decoder, value gojson.Value, &read Contents) void {
+    if decoder.IsNull(value) return
+    const target = gojson.Field("Contents", "screens", "map[string]string")
+    const opened = decoder.Object(value, target)
+    var screens = match opened {
+        Some(found): found
+        None: {
+            return
+        }
+    }
+    read.ScreensNull = false
+    while screens.Next(decoder) {
+        const into = gojson.Field("Contents", "screens", "string")
+        const name = match decoder.Text(screens.Value, into) {
+            Some(found): found
+            None: {
+                continue
+            }
+        }
+        const at = read.ScreenIDs.Find(screens.Key)
+        if at >= 0 {
+            read.ScreenNames.Set(at, $name)
+            continue
+        }
+        read.ScreenIDs.Append(text.Copy(screens.Key))
+        read.ScreenNames.Append($name)
+    }
+}
+
+// Returns the time now in UTC, to the microsecond.
+fn NowUTC() gojson.Time {
+    const micro = linux.ClockMicroseconds()
+    const seconds = i64.From(micro / 1000000) else {
+        return gojson.ZeroTime()
+    }
+    const rest = i64.From((micro % 1000000) * 1000) else {
+        return gojson.ZeroTime()
+    }
+    gojson.UnixTime(seconds, rest)
+}

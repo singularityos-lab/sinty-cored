@@ -1,0 +1,375 @@
+package sinty.core
+
+import gofiles
+import gojson
+import linux
+import sintytpm
+import std.bytes
+import std.env
+import std.fs
+import std.text
+import texts
+
+struct chipTPM implements sintytpm.TPM {
+    name String
+    missing bool
+    broken bool
+
+    fn mask(self) own bytes.Bytes {
+        var hasher = bytes.NewSha256()
+        // A hash of bytes in memory does not fail.
+        discard hasher.WriteBytes(bytes.FromText(self.name))
+        const sum = hasher.Finish() else {
+            return bytes.FromText("")
+        }
+        sum
+    }
+
+    fn masked(self, data bytes.Bytes) own bytes.Bytes {
+        const mask = self.mask()
+        var hex = ""
+        var index u64 = 0
+        while index < lengthOf(data) {
+            const one = data.At(index) else {
+                break
+            }
+            const other = mask.At(index % 32) else {
+                break
+            }
+            hex += texts.FormatUnsigned((one ^ other) >> 4, 16)
+            hex += texts.FormatUnsigned((one ^ other) & 15, 16)
+            index += 1
+        }
+        const out = texts.FromHex(hex) else {
+            return bytes.FromText("")
+        }
+        out
+    }
+
+    fn check(self, key bytes.Bytes) own bytes.Bytes {
+        var hasher = bytes.NewSha256()
+        // As above.
+        discard hasher.WriteBytes(bytes.FromText(self.name))
+        // As above.
+        discard hasher.WriteBytes(key)
+        const sum = hasher.Finish() else {
+            return bytes.FromText("")
+        }
+        sum
+    }
+
+    fn Fingerprint(&self) Result<String, sintytpm.TPMError> {
+        .Ok(text.Copy(self.name))
+    }
+
+    fn Seal(&self, key bytes.Bytes, pin String) Result<own sintytpm.Sealed, sintytpm.TPMError> {
+        if self.missing return .Err(.Unavailable)
+        if self.broken return .Err(.Failed("tcti init failed"))
+        if pin != "" return .Err(.Failed("the Core seals without a PIN"))
+        .Ok(own sintytpm.Sealed { Public = self.check(key) Private = self.masked(key) })
+    }
+
+    fn Unseal(
+        &self,
+        pin String,
+        public bytes.Bytes,
+        private bytes.Bytes
+    ) Result<own bytes.Bytes, sintytpm.TPMError> {
+        if self.broken return .Err(.Failed("tcti init failed"))
+        const key = self.masked(private)
+        if texts.Hex(self.check(key)) != texts.Hex(public) {
+            return .Err(.Failed("not this TPM"))
+        }
+        .Ok(key)
+    }
+
+    fn NewCounter(&self) Result<u64, sintytpm.TPMError> {
+        .Err(.Unavailable)
+    }
+
+    fn Counter(&self, index u64) Result<u64, sintytpm.TPMError> {
+        .Err(.Unavailable)
+    }
+
+    fn Bump(&self, index u64) Result<u64, sintytpm.TPMError> {
+        .Err(.Unavailable)
+    }
+
+    fn NewSigningKey(&self, auth bytes.Bytes) Result<own sintytpm.SigningKey, sintytpm.TPMError> {
+        .Err(.Unavailable)
+    }
+
+    fn Sign(
+        &self,
+        auth bytes.Bytes,
+        public bytes.Bytes,
+        private bytes.Bytes,
+        digest bytes.Bytes
+    ) Result<own bytes.Bytes, sintytpm.TPMError> {
+        .Err(.Unavailable)
+    }
+}
+
+fn chip(name String) own chipTPM {
+    own chipTPM { name = text.Copy(name) missing = false broken = false }
+}
+
+fn brokenChip(name String) own chipTPM {
+    own chipTPM { name = text.Copy(name) missing = false broken = true }
+}
+
+fn noChip() own chipTPM {
+    own chipTPM { name = "" missing = true broken = false }
+}
+
+fn vaultDir(name String) String {
+    var base = "/tmp"
+    match env.Get("TMPDIR") {
+        Ok(found): match found {
+            Some(value): {
+                base = value
+            }
+            None: {}
+        }
+        Err(problem): {}
+    }
+    const path = base + "/sinty-core-vault-" + name
+    // A directory left by an earlier run is cleared first.
+    discard fs.RemoveTree(path, 1024, 8)
+    gofiles.MakeAll(path, 448) else reason {
+        panic(reason)
+    }
+    path
+}
+
+fn loaded($result Result<own Kept, VaultError>) own Kept {
+    match result {
+        Ok(found): found
+        Err(error): panic(DescribeVault(error))
+    }
+}
+
+fn loadFailure($result Result<own Kept, VaultError>) String {
+    match result {
+        Ok(found): "loaded"
+        Err(error): DescribeVault(error)
+    }
+}
+
+test "the identity persists in a file of mode 0600" {
+    const dir = vaultDir("persists") + "/state"
+    var store = NewPlainStore(dir)
+    const first = loaded(store.Load())
+    expect(!first.Sealed)
+    const again = loaded(store.Load())
+    expect(first.Identity.ID() == again.Identity.ID())
+    const status = linux.Status(dir + "/identity") else {
+        panic("no identity file")
+    }
+    expect((status.Mode & 511) == 384)
+}
+
+test "the identity is sealed in the TPM and not left in the clear" {
+    const dir = vaultDir("sealed")
+    var store = NewStore(dir, chip("chip"))
+    const first = loaded(store.Load())
+    expect(first.Sealed)
+    expect(!exists(dir + "/identity"))
+    const kept = fs.ReadTextSync(dir + "/identity.sealed", 65536) else {
+        panic("no sealed file")
+    }
+    expect(!text.Contains(kept, texts.Hex(first.Identity.Seed)))
+    const again = loaded(store.Load())
+    expect(again.Sealed && again.Identity.ID() == first.Identity.ID())
+}
+
+test "a plain identity moves into the TPM" {
+    const dir = vaultDir("moves")
+    var plain = NewPlainStore(dir)
+    const old = loaded(plain.Load())
+    var store = NewStore(dir, chip("chip"))
+    const moved = loaded(store.Load())
+    expect(moved.Sealed && moved.Identity.ID() == old.Identity.ID())
+    expect(!exists(dir + "/identity"))
+}
+
+test "without a TPM the file is kept" {
+    const dir = vaultDir("missing")
+    var store = NewStore(dir, noChip())
+    const kept = loaded(store.Load())
+    expect(!kept.Sealed)
+    expect(exists(dir + "/identity"))
+}
+
+test "a broken TPM keeps the file until it works" {
+    const dir = vaultDir("broken")
+    var store = NewStore(dir, brokenChip("chip"))
+    const first = loaded(store.Load())
+    expect(!first.Sealed)
+    var fixed = NewStore(dir, chip("chip"))
+    const later = loaded(fixed.Load())
+    expect(later.Sealed && later.Identity.ID() == first.Identity.ID())
+}
+
+test "the TPM comes back after a failed start" {
+    const dir = vaultDir("back")
+    var working = NewStore(dir, chip("chip"))
+    const first = loaded(working.Load())
+    var broken = NewStore(dir, brokenChip("chip"))
+    const refused = loadFailure(broken.Load())
+    expect(refused == "the TPM no longer opens the Core identity: tcti init failed")
+    discard loaded(broken.Recover())
+    expect(broken.Lost())
+    expect(!broken.Reclaim())
+    var back = NewStore(dir, chip("chip"))
+    expect(back.Reclaim() && !back.Lost())
+    const after = loaded(back.Load())
+    expect(after.Sealed && after.Identity.ID() == first.Identity.ID())
+}
+
+test "a cleared TPM loses the identity until a backup brings it back" {
+    const dir = vaultDir("cleared")
+    var before = NewStore(dir, chip("chip"))
+    const first = loaded(before.Load())
+    var store = NewStore(dir, chip("cleared"))
+    const refused = loadFailure(store.Load())
+    expect(refused == "the TPM no longer opens the Core identity: not this TPM")
+    const fresh = loaded(store.Recover())
+    expect(fresh.Sealed && fresh.Identity.ID() != first.Identity.ID() && store.Lost())
+    discard loaded(store.Load())
+    expect(store.Lost())
+    const adopted = store.Adopt(first.Identity.Seed) else error {
+        panic(DescribeVault(error))
+    }
+    expect(adopted && !store.Lost())
+    const back = loaded(store.Load())
+    expect(back.Identity.ID() == first.Identity.ID())
+}
+
+fn restoreFailure($result Result<own Contents, VaultError>) String {
+    match result {
+        Ok(found): "restored"
+        Err(error): DescribeVault(error)
+    }
+}
+
+test "a backup opens with its code, typed any way, and nothing else" {
+    var store = NewPlainStore(vaultDir("backup"))
+    const kept = loaded(store.Load())
+    var ids = texts.NewList()
+    ids.Append("aa")
+    var names = texts.NewList()
+    names.Append("TV")
+    const contents = own Contents {
+        Seed = copiedBytes(kept.Identity.Seed)
+        Name = "Salotto"
+        ScreenIDs = ids
+        ScreenNames = names
+        ScreensNull = false
+        Created = NowUTC()
+    }
+    const made = Backup(contents) else reason {
+        panic(reason)
+    }
+    const sealed = texts.Hex(made.Data)
+    expect(!text.Contains(sealed, texts.Hex(kept.Identity.Seed)))
+    expect(!text.Contains(sealed, texts.Hex(bytes.FromText("Salotto"))))
+    expect(text.ByteLen(made.Code) == 29)
+    const typed = texts.Lower(texts.Replace(made.Code, "-", " "))
+    const read = Restore(made.Data, typed) else error {
+        panic(DescribeVault(error))
+    }
+    const restored = read.Identity() else reason {
+        panic(reason)
+    }
+    expect(restored.ID() == kept.Identity.ID() && read.Name == "Salotto")
+    expect(read.ScreenIDs.At(0) == "aa" && read.ScreenNames.At(0) == "TV")
+    var wrong = "0" + texts.Slice(made.Code, 1, 29)
+    if texts.Slice(made.Code, 0, 1) == "0" {
+        wrong = "1" + texts.Slice(made.Code, 1, 29)
+    }
+    expect(restoreFailure(Restore(made.Data, wrong)) == "wrong recovery code")
+    const size = lengthOf(made.Data)
+    const head = made.Data.Slice(0, size - 1) else {
+        panic("slice")
+    }
+    const last = made.Data.At(size - 1) else {
+        panic("at")
+    }
+    const madeDamaged = bytes.NewBuilder(size) else {
+        panic("builder")
+    }
+    var damaged = madeDamaged
+    discard damaged.Write(head)
+    discard damaged.WriteByte(last ^ 1)
+    const changed = damaged.Finish() else {
+        panic("finish")
+    }
+    expect(restoreFailure(Restore(changed, made.Code)) == "wrong recovery code")
+    const hello = bytes.FromText("hello")
+    expect(restoreFailure(Restore(hello, made.Code)) == "not a Sinty Core backup")
+}
+
+fn backupCases() texts.List {
+    var out = texts.NewList()
+    const content = fs.ReadTextSync("testdata/backups.txt", 1048576) else {
+        return out
+    }
+    const lines = texts.Lines(content)
+    var index = 0
+    while index < lines.Len() {
+        if text.StartsWith(lines.At(index), "backup ") {
+            out.Append(text.Copy(lines.At(index)))
+        }
+        index += 1
+    }
+    out
+}
+
+test "backups made by Go open and encode as Go encodes them" {
+    const cases = backupCases()
+    expect(cases.Len() == 3)
+    var index = 0
+    while index < cases.Len() {
+        const f = texts.Fields(cases.At(index))
+        index += 1
+        const read = Restore(hexOf(f.At(2)), f.At(1)) else error {
+            panic(DescribeVault(error))
+        }
+        expect(texts.Hex(read.document()) == f.At(3))
+    }
+}
+
+test "backups made here are written for Go to check" {
+    const cases = backupCases()
+    var report = ""
+    var index = 0
+    while index < cases.Len() {
+        const f = texts.Fields(cases.At(index))
+        index += 1
+        const read = Restore(hexOf(f.At(2)), f.At(1)) else error {
+            panic(DescribeVault(error))
+        }
+        const made = Backup(read) else reason {
+            panic(reason)
+        }
+        report += "backup " + made.Code + " " + texts.Hex(made.Data) + " "
+        report += texts.Hex(read.document()) + "\n"
+    }
+    const out = vaultDir("report") + "/backups.txt"
+    gofiles.WriteFileMode(out, bytes.FromText(report), 420) else reason {
+        panic(reason)
+    }
+}
+
+test "the sealed identity is written as Go writes it" {
+    const one = texts.FromHex("010203") else {
+        panic("hex")
+    }
+    const two = texts.FromHex("04") else {
+        panic("hex")
+    }
+    const sealed = own sintytpm.Sealed { Public = one Private = two }
+    const written = texts.Lossy(sealedDocument(sealed))
+    expect(written == "{\"pub\":\"AQID\",\"priv\":\"BA==\"}")
+}
