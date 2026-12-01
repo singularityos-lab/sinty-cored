@@ -1,0 +1,152 @@
+package sinty.core
+
+import linux
+import std.collections
+import std.text
+import texts
+
+// Names the way a screen is reached.
+enum Route {
+    // A USB cable.
+    Cable
+    // The local network.
+    Network
+    // A direct wireless link.
+    Direct
+    // No way at all.
+    Nothing
+}
+
+// Names a route as the service reports it.
+fn RouteName(route Route) String {
+    match route {
+        Cable: "cable"
+        Network: "network"
+        Direct: "direct"
+        Nothing: "none"
+    }
+}
+
+// Tells which ways to a screen are open.
+struct LinkState {
+    // Tells whether a cable is in.
+    Cable bool
+    // Tells whether the local network is up.
+    LAN bool
+    // Tells whether a direct link is up.
+    Direct bool
+}
+
+// Picks the best open way: a cable, then the network, then a direct
+// link.
+fn ChooseRoute(state LinkState) Route {
+    if state.Cable return .Cable
+    if state.LAN return .Network
+    if state.Direct return .Direct
+    .Nothing
+}
+
+// One network interface and its addresses.
+struct LinkInterface {
+    // Holds the name, as `wlan0`.
+    Name String
+    // Tells whether it is up and running.
+    Up bool
+    // Holds its addresses, written without a port.
+    Addresses texts.List
+}
+
+fn ipv4Of(address String) String {
+    var plain = text.Copy(address)
+    if text.StartsWith(plain, "::ffff:") {
+        const size = text.ByteLen(plain)
+        const rest = text.Slice(plain, 7, size) else {
+            return ""
+        }
+        plain = rest
+    }
+    if text.Contains(plain, ":") return ""
+    if texts.Split(plain, 46).Len() != 4 return ""
+    plain
+}
+
+fn routable(address String) bool {
+    const four = ipv4Of(address)
+    if four == "" return false
+    if text.StartsWith(four, "127.") return false
+    !text.StartsWith(four, "169.254.")
+}
+
+fn tetherName(name String) bool {
+    name == "lo" || text.StartsWith(name, "p2p-") || text.StartsWith(name, "usb")
+}
+
+// Tells whether a local network is up: an interface that is running,
+// is not the loopback, a direct link or a cable, and holds an IPv4
+// address that is neither loopback nor link-local.
+fn OnLAN($interfaces own collections.Queue<LinkInterface>) bool {
+    var listed = interfaces
+    while true {
+        const next = listed.Dequeue()
+        const found = match next {
+            Some(entry): entry
+            None: {
+                break
+            }
+        }
+        if !found.Up || tetherName(found.Name) continue
+        var index = 0
+        while index < found.Addresses.Len() {
+            if routable(found.Addresses.At(index)) return true
+            index += 1
+        }
+    }
+    false
+}
+
+fn joinInterface(&out collections.Queue<LinkInterface>, entry linux.InterfaceAddress) void {
+    var count = out.Len()
+    var placed = false
+    while count > 0 {
+        count -= 1
+        const next = out.Dequeue()
+        var known = match next {
+            Some(found): found
+            None: {
+                break
+            }
+        }
+        if known.Name == entry.Interface {
+            known.Addresses.Append(text.Copy(entry.Address))
+            placed = true
+        }
+        out.Enqueue($known)
+    }
+    if placed return
+    var addresses = texts.NewList()
+    addresses.Append(text.Copy(entry.Address))
+    out.Enqueue(LinkInterface {
+        Name = text.Copy(entry.Interface)
+        Up = entry.Running
+        Addresses = addresses
+    })
+}
+
+// Lists this machine's interfaces that are up with their addresses.
+fn SystemInterfaces() own collections.Queue<LinkInterface> {
+    var out = collections.NewQueue<LinkInterface>()
+    const listed = linux.InterfaceAddresses() else {
+        return out
+    }
+    var entries = listed
+    while true {
+        const next = entries.Dequeue()
+        match next {
+            Some(entry): joinInterface(&out, entry)
+            None: {
+                break
+            }
+        }
+    }
+    out
+}

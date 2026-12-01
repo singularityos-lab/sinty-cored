@@ -1,0 +1,63 @@
+package sinty.core
+
+import std.bytes
+import std.collections
+import texts
+
+fn sampleEvents() own collections.Queue<InputEvent> {
+    var out = collections.NewQueue<InputEvent>()
+    out.Enqueue(InputEvent { Kind = .Motion Code = 0 Value = 0 X = 32768 Y = 100 })
+    out.Enqueue(InputEvent { Kind = .Button Code = 272 Value = 1 X = 0 Y = 0 })
+    out.Enqueue(InputEvent { Kind = .Wheel Code = 0 Value = -1 X = 0 Y = 0 })
+    out.Enqueue(InputEvent { Kind = .Key Code = 30 Value = 1 X = 0 Y = 0 })
+    out.Enqueue(InputEvent {
+        Kind = .Approach
+        Code = 3
+        Value = -2147483648
+        X = 65535
+        Y = 7
+    })
+    out
+}
+
+fn goInput() String {
+    "01000000000000000000000080000064" + "02000000000001100000000100000000" +
+        "0300000000000000ffffffff00000000" + "040000000000001e0000000100000000" +
+        "050000000000000380000000ffff0007"
+}
+
+test "events pack as the Go service packs them and read back the same" {
+    const packed = EncodeInput(sampleEvents()) else reason {
+        panic(reason)
+    }
+    expect(texts.Hex(packed) == goInput())
+    const madeRead = DecodeInput(packed) else reason {
+        panic(reason)
+    }
+    var read = madeRead
+    const again = EncodeInput($read) else reason {
+        panic(reason)
+    }
+    expect(texts.Hex(again) == goInput())
+}
+
+test "short events and unknown kinds are damaged" {
+    const short = texts.FromHex("090000") else {
+        panic("hex")
+    }
+    match DecodeInput(short) {
+        Ok(events): panic("a short event was accepted")
+        Err(reason): expect(reason == "damaged input event")
+    }
+    const unknown = texts.FromHex("00000000000000000000000000000000") else {
+        panic("hex")
+    }
+    match DecodeInput(unknown) {
+        Ok(events): panic("an unknown kind was accepted")
+        Err(reason): expect(reason == "damaged input event")
+    }
+    const none = DecodeInput(bytes.FromText("")) else reason {
+        panic(reason)
+    }
+    expect(none.Len() == 0)
+}

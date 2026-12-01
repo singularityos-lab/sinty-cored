@@ -1,0 +1,174 @@
+package sinty.core
+
+import std.bytes
+import std.collections
+
+// Names what an input event does.
+enum InputKind {
+    // The pointer moved to X and Y.
+    Motion
+    // A button went down or up.
+    Button
+    // The wheel turned.
+    Wheel
+    // A key went down or up.
+    Key
+    // The pointer neared an edge of the screen.
+    Approach
+}
+
+fn inputKindOf(value u64) Option<InputKind> {
+    if value == 1 return .Some(.Motion)
+    if value == 2 return .Some(.Button)
+    if value == 3 return .Some(.Wheel)
+    if value == 4 return .Some(.Key)
+    if value == 5 return .Some(.Approach)
+    .None
+}
+
+fn inputKindNumber(kind InputKind) u64 {
+    match kind {
+        Motion: 1
+        Button: 2
+        Wheel: 3
+        Key: 4
+        Approach: 5
+    }
+}
+
+// One input event as it crosses the wire, sixteen bytes long.
+struct InputEvent {
+    // Holds what the event does.
+    Kind InputKind
+    // Holds the button, key or wheel axis, or the edge neared.
+    Code u32
+    // Holds whether it went down, the wheel steps or how near the edge.
+    Value i32
+    // Holds the pointer position across the screen, 0 to 65535.
+    X u16
+    // Holds the pointer position down the screen, 0 to 65535.
+    Y u16
+}
+
+fn inputSize() u64 {
+    16
+}
+
+fn badInput() String {
+    "damaged input event"
+}
+
+fn signedBits(value i32) u64 {
+    const wide = i64.From(value)
+    if wide >= 0 {
+        const plain = u64.From(wide) else {
+            return 0
+        }
+        return plain
+    }
+    const flipped = u64.From(wide + 4294967296) else {
+        return 0
+    }
+    flipped
+}
+
+fn signedOf(bits u64) i32 {
+    const wide = i64.From(bits) else {
+        return 0
+    }
+    var value = wide
+    if value >= 2147483648 {
+        value -= 4294967296
+    }
+    const narrow = i32.From(value) else {
+        return 0
+    }
+    narrow
+}
+
+// Packs events for the wire.
+fn EncodeInput(
+    $events own collections.Queue<InputEvent>
+) Result<own bytes.Bytes, String> {
+    var listed = events
+    const count = u64.From(listed.Len()) else {
+        return .Err("out of memory")
+    }
+    const made = bytes.NewBuilder(count * inputSize()) else {
+        return .Err("out of memory")
+    }
+    var out = made
+    while true {
+        const next = listed.Dequeue()
+        const event = match next {
+            Some(found): found
+            None: {
+                break
+            }
+        }
+        out.WriteByte(inputKindNumber(event.Kind)) else {
+            return .Err("out of memory")
+        }
+        var pad u64 = 0
+        while pad < 3 {
+            out.WriteByte(0) else {
+                return .Err("out of memory")
+            }
+            pad += 1
+        }
+        putBig32(&out, u64.From(event.Code)) else {
+            return .Err("out of memory")
+        }
+        putBig32(&out, signedBits(event.Value)) else {
+            return .Err("out of memory")
+        }
+        putBig16(&out, u64.From(event.X)) else reason {
+            return .Err(reason)
+        }
+        putBig16(&out, u64.From(event.Y)) else reason {
+            return .Err(reason)
+        }
+    }
+    const finished = out.Finish() else {
+        return .Err("out of memory")
+    }
+    .Ok(finished)
+}
+
+// Reads events from the wire; a length that is not a multiple of sixteen
+// or a kind it does not know makes the whole message damaged.
+fn DecodeInput(data bytes.Bytes) Result<own collections.Queue<InputEvent>, String> {
+    const size = lengthOf(data)
+    if size % inputSize() != 0 return .Err(badInput())
+    var out = collections.NewQueue<InputEvent>()
+    var at u64 = 0
+    while at < size {
+        const number = data.At(at) else {
+            return .Err(badInput())
+        }
+        const kind = match inputKindOf(number) {
+            Some(found): found
+            None: {
+                return .Err(badInput())
+            }
+        }
+        const code = u32.From(big32At(data, at + 4)) else {
+            return .Err(badInput())
+        }
+        const x = u16.From(big16At(data, at + 12)) else {
+            return .Err(badInput())
+        }
+        const y = u16.From(big16At(data, at + 14)) else {
+            return .Err(badInput())
+        }
+        out.Enqueue(InputEvent {
+            Kind = kind
+            Code = code
+            Value = signedOf(big32At(data, at + 8))
+            X = x
+            Y = y
+        })
+        at += inputSize()
+    }
+    .Ok(out)
+}

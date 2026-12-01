@@ -1,0 +1,58 @@
+package sinty.core
+
+import std.collections
+import std.text
+import texts
+
+fn linkInterface(name String, up bool, address String) LinkInterface {
+    var addresses = texts.NewList()
+    addresses.Append(text.Copy(address))
+    LinkInterface { Name = text.Copy(name) Up = up Addresses = addresses }
+}
+
+fn routeFor(cable bool, lan bool, direct bool) String {
+    RouteName(ChooseRoute(LinkState { Cable = cable LAN = lan Direct = direct }))
+}
+
+test "the best open route wins" {
+    expect(routeFor(true, true, true) == "cable")
+    expect(routeFor(false, true, true) == "network")
+    expect(routeFor(false, false, true) == "direct")
+    expect(routeFor(false, false, false) == "none")
+}
+
+test "only a running interface with a routable address is a LAN" {
+    var none = collections.NewQueue<LinkInterface>()
+    none.Enqueue(linkInterface("lo", true, "127.0.0.1"))
+    none.Enqueue(linkInterface("wlan0", false, "192.168.1.4"))
+    none.Enqueue(linkInterface("p2p-wlan0-0", true, "192.168.49.1"))
+    none.Enqueue(linkInterface("usb0", true, "10.55.0.1"))
+    none.Enqueue(linkInterface("eth0", true, "169.254.3.3"))
+    none.Enqueue(linkInterface("eth1", true, "fd00::4"))
+    expect(!OnLAN($none))
+    var one = collections.NewQueue<LinkInterface>()
+    one.Enqueue(linkInterface("wlan0", true, "192.168.1.4"))
+    expect(OnLAN($one))
+    var mapped = collections.NewQueue<LinkInterface>()
+    mapped.Enqueue(linkInterface("eth0", true, "::ffff:10.0.0.2"))
+    expect(OnLAN($mapped))
+}
+
+test "the loopback is listed among this machine's interfaces" {
+    var listed = SystemInterfaces()
+    var found = false
+    while true {
+        const next = listed.Dequeue()
+        match next {
+            Some(entry): {
+                if entry.Name == "lo" {
+                    found = entry.Up && entry.Addresses.Len() > 0
+                }
+            }
+            None: {
+                break
+            }
+        }
+    }
+    expect(found)
+}
