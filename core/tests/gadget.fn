@@ -1,0 +1,152 @@
+package sinty.core
+
+import gofiles
+import linux
+import std.bytes
+import std.fs
+import std.text
+
+fn fakeGadget(name String) Gadget {
+    const root = scratchDir(name)
+    gofiles.MakeAll(root + "/udc/fe980000.usb", 493) else reason {
+        panic(reason)
+    }
+    const state = root + "/udc/fe980000.usb/state"
+    gofiles.WriteFileMode(state, bytes.FromText("configured\n"), 420) else reason {
+        panic(reason)
+    }
+    gofiles.MakeAll(root + "/usb_gadget", 493) else reason {
+        panic(reason)
+    }
+    Gadget {
+        Root = root + "/usb_gadget"
+        UDCDir = root + "/udc"
+        Name = "sinty"
+        wholeTrees = true
+    }
+}
+
+fn gadgetRead(path String) String {
+    const found = fs.ReadTextSync(path, 65536) else {
+        panic("cannot read " + path)
+    }
+    found
+}
+
+fn linked(path String) Option<String> {
+    match linux.ReadLink(path) {
+        Ok(found): .Some(found)
+        Err(error): .None
+    }
+}
+
+fn present(path String) bool {
+    match linux.LinkStatus(path) {
+        Ok(found): true
+        Err(error): false
+    }
+}
+
+test "a disk and a network share one port" {
+    const gadget = fakeGadget("gadget-both")
+    const disk = scratchDir("gadget-disk") + "/disk.img"
+    CreateDisk(disk, 1073741824) else reason {
+        panic(reason)
+    }
+    const made = linux.Status(disk) else {
+        panic("no disk")
+    }
+    expect(made.Size == 1073741824)
+    const config = GadgetConfig {
+        Network = true
+        Disk = text.Copy(disk)
+        Serial = "abc"
+        Product = "Sinty Core"
+    }
+    gadget.Apply(config) else reason {
+        panic(reason)
+    }
+    expect(gadgetRead(gadget.dir("UDC")) == "fe980000.usb")
+    expect(gadgetRead(gadget.dir("functions/mass_storage.usb0/lun.0/file")) == disk)
+    expect(gadgetRead(gadget.dir("strings/0x409/product")) == "Sinty Core")
+    expect(gadgetRead(gadget.dir("idVendor")) == "0x1d6b")
+    match linked(gadget.dir("configs/c.1/ncm.usb0")) {
+        Some(found): expect(found == gadget.dir("functions/ncm.usb0"))
+        None: panic("network not linked")
+    }
+    match linked(gadget.dir("configs/c.1/mass_storage.usb0")) {
+        Some(found): expect(found == gadget.dir("functions/mass_storage.usb0"))
+        None: panic("disk not linked")
+    }
+    expect(gadget.Active() && gadget.State() == "configured")
+    const network = GadgetConfig { Network = true Disk = "" Serial = "" Product = "" }
+    gadget.Apply(network) else reason {
+        panic(reason)
+    }
+    expect(!present(gadget.dir("configs/c.1/mass_storage.usb0")))
+    CreateDisk(disk, 4096) else reason {
+        panic(reason)
+    }
+    const kept = linux.Status(disk) else {
+        panic("no disk")
+    }
+    expect(kept.Size == 1073741824)
+}
+
+test "a function another service keeps stays on the gadget" {
+    const gadget = fakeGadget("gadget-shared")
+    gofiles.MakeAll(gadget.dir("functions/ffs.aoa"), 493) else reason {
+        panic(reason)
+    }
+    gofiles.MakeAll(gadget.dir("configs/c.1"), 493) else reason {
+        panic(reason)
+    }
+    linux.SymbolicLink(gadget.dir("functions/ffs.aoa"), gadget.dir("configs/c.1/ffs.aoa")) else {
+        panic("link")
+    }
+    gofiles.WriteFileMode(gadget.dir("idVendor"), bytes.FromText("0x18d1"), 420) else reason {
+        panic(reason)
+    }
+    gofiles.WriteFileMode(gadget.dir("UDC"), bytes.FromText("fe980000.usb"), 420) else reason {
+        panic(reason)
+    }
+    const network = GadgetConfig { Network = true Disk = "" Serial = "abc" Product = "Sinty Core" }
+    gadget.Apply(network) else reason {
+        panic(reason)
+    }
+    expect(gadgetRead(gadget.dir("idVendor")) == "0x18d1")
+    expect(present(gadget.dir("configs/c.1/ffs.aoa")))
+    expect(present(gadget.dir("configs/c.1/ncm.usb0")))
+    const nothing = GadgetConfig { Network = false Disk = "" Serial = "" Product = "" }
+    gadget.Apply(nothing) else reason {
+        panic(reason)
+    }
+    expect(!present(gadget.dir("configs/c.1/ncm.usb0")))
+    expect(present(gadget.dir("configs/c.1/ffs.aoa")))
+    expect(gadgetRead(gadget.dir("UDC")) == "fe980000.usb")
+}
+
+test "without a port nothing is shared" {
+    const gadget = fakeGadget("gadget-none")
+    // The controllers folder is gone either way.
+    discard fs.RemoveTree(gadget.UDCDir, 64, 8)
+    const network = GadgetConfig { Network = true Disk = "" Serial = "" Product = "" }
+    match gadget.Apply(network) {
+        Ok: panic("shared without a port")
+        Err(reason): expect(reason == NoPort())
+    }
+    expect(gadget.State() == "unsupported")
+    expect(!gadget.Active())
+}
+
+test "a mounted disk image is in use" {
+    const info = scratchDir("gadget-mounts") + "/mountinfo"
+    const line = "40 1 7:0 / /mnt rw - ext4 /var/lib/sinty-cored/disk.img rw\n"
+    gofiles.WriteFileMode(info, bytes.FromText(line), 420) else reason {
+        panic(reason)
+    }
+    expect(InUse("/var/lib/sinty-cored/disk.img", info))
+    expect(!InUse("/other.img", info))
+    expect(!InUse("/other.img", info + ".missing"))
+    expect(parentOf("/a/b/c.img") == "/a/b" && parentOf("c.img") == "." && parentOf("/c") == "/")
+}

@@ -1,0 +1,370 @@
+package sinty.core
+
+import gofiles
+import linux
+import std.bytes
+import std.collections
+import std.fs
+import std.text
+import texts
+
+// Returns why the computer cannot share itself over USB.
+fn NoPort() String {
+    "this computer has no USB port that can act as a device"
+}
+
+// What the USB gadget offers the computer it is plugged into.
+struct GadgetConfig {
+    // Tells whether a network over USB is offered.
+    Network bool
+    // Holds the disk image offered as a USB disk, or nothing.
+    Disk String
+    // Holds the serial number the gadget reports.
+    Serial String
+    // Holds the product name the gadget reports.
+    Product String
+}
+
+struct gadgetStep {
+    parent String
+    path String
+    value String
+}
+
+fn ownedFunction(name String) bool {
+    name == "ncm.usb0" || name == "mass_storage.usb0"
+}
+
+fn ownedFunctions() texts.List {
+    var out = texts.NewList()
+    out.Append("ncm.usb0")
+    out.Append("mass_storage.usb0")
+    out
+}
+
+fn readTrimmed(path String) Option<String> {
+    match fs.ReadTextSync(path, 65536) {
+        Ok(found): .Some(texts.TrimSpace(found))
+        Err(problem): .None
+    }
+}
+
+fn writeValue(path String, value String) Result<void, String> {
+    gofiles.WriteFileMode(path, bytes.FromText(value), 420)
+}
+
+fn removeQuietly(path String) void {
+    match linux.RemovePath(path) {
+        Ok: {}
+        // A path already gone or still in use is left as Go's
+        // os.Remove leaves it.
+        Err(error): {}
+    }
+}
+
+// The USB device side of the computer in configfs: a gadget named after
+// the system that offers a network, a disk, or both, next to functions
+// other services keep on the same gadget.
+struct Gadget {
+    // Holds the configfs folder of the gadgets.
+    Root String
+    // Holds the folder that lists the USB device controllers.
+    UDCDir String
+    // Holds the name of the gadget.
+    Name String
+    // Tells whether a folder is removed with what it holds, as tests do
+    // on a disk where configfs would remove its files itself.
+    wholeTrees bool
+
+    fn dir(self, parts String) String {
+        if parts == "" return self.Root + "/" + self.Name
+        self.Root + "/" + self.Name + "/" + parts
+    }
+
+    fn rmdir(self, path String) Result<void, String> {
+        if self.wholeTrees {
+            // A missing tree is what removing it wants.
+            discard fs.RemoveTree(path, 4096, 16)
+            return .Ok
+        }
+        match linux.RemovePath(path) {
+            Ok: .Ok
+            Err(error): .Err(gofiles.PathFailure("remove", path, error))
+        }
+    }
+
+    // Returns the controller that can act as a device.
+    fn Port(self) Result<String, String> {
+        const names = gofiles.SortedNames(self.UDCDir)
+        if names.Len() == 0 return .Err(NoPort())
+        .Ok(text.Copy(names.At(0)))
+    }
+
+    // Says how the controller is linked to a computer, as the kernel
+    // words it: `configured`, `not attached` and so on.
+    fn State(self) String {
+        const port = match self.Port() {
+            Ok(found): found
+            Err(reason): {
+                return "unsupported"
+            }
+        }
+        match readTrimmed(self.UDCDir + "/" + port + "/state") {
+            Some(found): found
+            None: "unknown"
+        }
+    }
+
+    // Tells whether the gadget is bound to a controller.
+    fn Active(self) bool {
+        match readTrimmed(self.dir("UDC")) {
+            Some(found): found != ""
+            None: false
+        }
+    }
+
+    fn foreignFunctions(self) texts.List {
+        var out = texts.NewList()
+        const names = gofiles.SortedNames(self.dir("functions"))
+        var index = 0
+        while index < names.Len() {
+            if !ownedFunction(names.At(index)) {
+                out.Append(text.Copy(names.At(index)))
+            }
+            index += 1
+        }
+        out
+    }
+
+    fn foreignLinks(self) texts.List {
+        var out = texts.NewList()
+        const config = self.dir("configs/c.1")
+        const names = gofiles.SortedNames(config)
+        var index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            index += 1
+            if ownedFunction(name) continue
+            match linux.LinkStatus(config + "/" + name) {
+                Ok(found): {
+                    if (found.Mode & 61440) == 40960 {
+                        out.Append(text.Copy(name))
+                    }
+                }
+                Err(error): {}
+            }
+        }
+        out
+    }
+
+    // Takes the functions this service added off the gadget, and the
+    // gadget itself when no other service keeps a function on it. A
+    // gadget another service still uses is bound to its port again.
+    fn Remove(self) Result<void, String> {
+        match linux.Status(self.dir("")) {
+            Ok(found): {}
+            Err(error): {
+                if linux.ErrorNumber(error) == 2 return .Ok
+            }
+        }
+        var port = ""
+        match readTrimmed(self.dir("UDC")) {
+            Some(found): {
+                port = found
+            }
+            None: {}
+        }
+        // An unbound gadget refuses nothing that follows.
+        discard writeValue(self.dir("UDC"), "\n")
+        const owned = ownedFunctions()
+        var index = 0
+        while index < owned.Len() {
+            removeQuietly(self.dir("configs/c.1/" + owned.At(index)))
+            // A function another step already removed is fine.
+            discard self.rmdir(self.dir("functions/" + owned.At(index)))
+            index += 1
+        }
+        const functions = self.foreignFunctions()
+        if functions.Len() > 0 {
+            if self.foreignLinks().Len() > 0 && port != "" {
+                return writeValue(self.dir("UDC"), port)
+            }
+            return .Ok
+        }
+        // Each folder that stays is removed by the gadget's own removal
+        // below, or reported there.
+        discard self.rmdir(self.dir("configs/c.1/strings/0x409"))
+        discard self.rmdir(self.dir("configs/c.1"))
+        discard self.rmdir(self.dir("strings/0x409"))
+        removeQuietly(self.dir("functions"))
+        removeQuietly(self.dir("configs"))
+        removeQuietly(self.dir("strings"))
+        self.rmdir(self.dir(""))
+    }
+
+    fn steps(self, config GadgetConfig, shared bool) own collections.Queue<gadgetStep> {
+        var out = collections.NewQueue<gadgetStep>()
+        const top = self.dir("")
+        if !shared {
+            const words = self.dir("strings/0x409")
+            const configured = self.dir("configs/c.1")
+            const named = self.dir("configs/c.1/strings/0x409")
+            out.Enqueue(step(top, "idVendor", "0x1d6b"))
+            out.Enqueue(step(top, "idProduct", "0x0104"))
+            out.Enqueue(step(top, "bcdDevice", "0x0100"))
+            out.Enqueue(step(top, "bcdUSB", "0x0200"))
+            out.Enqueue(step(words, "manufacturer", "Sinty"))
+            out.Enqueue(step(words, "product", config.Product))
+            out.Enqueue(step(words, "serialnumber", config.Serial))
+            out.Enqueue(step(named, "configuration", "Sinty Core"))
+            out.Enqueue(step(configured, "MaxPower", "250"))
+        }
+        if config.Network {
+            out.Enqueue(step(self.dir("functions/ncm.usb0"), "qmult", "5"))
+        }
+        if config.Disk != "" {
+            const storage = self.dir("functions/mass_storage.usb0")
+            const lun = storage + "/lun.0"
+            out.Enqueue(step(storage, "stall", "1"))
+            out.Enqueue(step(lun, "removable", "1"))
+            out.Enqueue(step(lun, "ro", "0"))
+            out.Enqueue(step(lun, "nofua", "1"))
+            out.Enqueue(step(lun, "file", config.Disk))
+        }
+        out
+    }
+
+    fn undo(self, reason String) Result<void, String> {
+        // The first failure is the one worth reporting.
+        discard self.Remove()
+        .Err(text.Copy(reason))
+    }
+
+    fn link(self, name String) Result<void, String> {
+        const target = self.dir("functions/" + name)
+        const path = self.dir("configs/c.1/" + name)
+        match linux.SymbolicLink(target, path) {
+            Ok: .Ok
+            Err(error): {
+                const words = linux.ErrorText(linux.ErrorNumber(error))
+                .Err("symlink " + target + " " + path + ": " + words)
+            }
+        }
+    }
+
+    // Makes the gadget offer what a config asks for and binds it to the
+    // port, keeping the ids and functions of a gadget another service
+    // already shares.
+    fn Apply(self, config GadgetConfig) Result<void, String> {
+        self.Remove() else reason {
+            return .Err(reason)
+        }
+        if !config.Network && config.Disk == "" return .Ok
+        const port = self.Port() else reason {
+            return .Err(reason)
+        }
+        const shared = self.foreignFunctions().Len() > 0
+        // A gadget that was not bound takes the empty value as well.
+        discard writeValue(self.dir("UDC"), "\n")
+        var pending = self.steps(config, shared)
+        while pending.Len() > 0 {
+            const next = match pending.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            match gofiles.MakeAll(next.parent, 493) {
+                Ok: {}
+                Err(reason): {
+                    return self.undo(reason)
+                }
+            }
+            match writeValue(next.path, next.value) {
+                Ok: {}
+                Err(reason): {
+                    return self.undo(reason)
+                }
+            }
+        }
+        if config.Network {
+            match self.link("ncm.usb0") {
+                Ok: {}
+                Err(reason): {
+                    return self.undo(reason)
+                }
+            }
+        }
+        if config.Disk != "" {
+            match self.link("mass_storage.usb0") {
+                Ok: {}
+                Err(reason): {
+                    return self.undo(reason)
+                }
+            }
+        }
+        match writeValue(self.dir("UDC"), port) {
+            Ok: .Ok
+            Err(reason): self.undo(reason)
+        }
+    }
+}
+
+fn step(parent String, name String, value String) gadgetStep {
+    gadgetStep { parent = text.Copy(parent) path = parent + "/" + name value = text.Copy(value) }
+}
+
+// Makes the gadget of this system on the usual configfs and sysfs paths.
+fn NewGadget() Gadget {
+    Gadget {
+        Root = "/sys/kernel/config/usb_gadget"
+        UDCDir = "/sys/class/udc"
+        Name = "sinty"
+        wholeTrees = false
+    }
+}
+
+// Makes a disk image of a size, leaving one that is already as large.
+fn CreateDisk(path String, size u64) Result<void, String> {
+    match linux.Status(path) {
+        Ok(found): {
+            if found.Size >= size return .Ok
+        }
+        Err(error): {}
+    }
+    gofiles.MakeAll(parentOf(path), 448) else reason {
+        return .Err(reason)
+    }
+    const flags = linux.ReadWriteFlag() | linux.CreateFlag()
+    const descriptor = linux.OpenFile(path, flags, 384) else error {
+        return .Err(gofiles.PathFailure("open", path, error))
+    }
+    const grown = linux.Resize(descriptor, size)
+    linux.CloseDescriptor(descriptor)
+    match grown {
+        Ok: .Ok
+        Err(error): .Err(gofiles.PathFailure("truncate", path, error))
+    }
+}
+
+fn parentOf(path String) String {
+    var end = text.ByteLen(path)
+    while end > 1 && texts.ByteAt(path, end - 1) == 47 {
+        end -= 1
+    }
+    while end > 0 && texts.ByteAt(path, end - 1) != 47 {
+        end -= 1
+    }
+    if end == 0 return "."
+    if end == 1 return "/"
+    texts.Slice(path, 0, end - 1)
+}
+
+// Tells whether a disk image is mounted on this system, from a
+// mountinfo file.
+fn InUse(path String, mountinfo String) bool {
+    match fs.ReadTextSync(mountinfo, 16777216) {
+        Ok(found): text.Contains(found, " " + path + " ")
+        Err(problem): false
+    }
+}
