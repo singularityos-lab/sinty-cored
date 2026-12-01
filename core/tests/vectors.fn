@@ -1,0 +1,137 @@
+package sinty.core
+
+import std.bytes
+import std.collections
+import std.fs
+import std.parse
+import std.text
+import texts
+
+fn hexOf(value String) own bytes.Bytes {
+    if value == "-" return bytes.FromText("")
+    const read = texts.FromHex(value) else {
+        panic("bad hex")
+    }
+    read
+}
+
+fn vectors(kind String) texts.List {
+    var out = texts.NewList()
+    const content = fs.ReadTextSync("testdata/vectors.txt", 1048576) else {
+        return out
+    }
+    const lines = texts.Lines(content)
+    var index = 0
+    while index < lines.Len() {
+        if text.StartsWith(lines.At(index), kind + " ") {
+            out.Append(text.Copy(lines.At(index)))
+        }
+        index += 1
+    }
+    out
+}
+
+fn six(f texts.List) own collections.Queue<own bytes.Bytes> {
+    sixParts(
+        hexOf(f.At(1)),
+        hexOf(f.At(2)),
+        hexOf(f.At(3)),
+        hexOf(f.At(4)),
+        hexOf(f.At(5)),
+        hexOf(f.At(6))
+    )
+}
+
+test "commitments match Go's" {
+    const cases = vectors("commit")
+    expect(cases.Len() == 3)
+    var index = 0
+    while index < cases.Len() {
+        const f = texts.Fields(cases.At(index))
+        index += 1
+        expect(texts.Hex(commitment(hexOf(f.At(1)), hexOf(f.At(2)))) == f.At(3))
+    }
+}
+
+test "transcripts match Go's for pairing and sessions" {
+    const cases = vectors("transcript")
+    expect(cases.Len() == 3)
+    var index = 0
+    while index < cases.Len() {
+        const f = texts.Fields(cases.At(index))
+        index += 1
+        expect(texts.Hex(Transcript("sinty-core pair v1", $six(f))) == f.At(7))
+        expect(texts.Hex(Transcript("sinty-core session v1", $six(f))) == f.At(8))
+    }
+}
+
+test "the code and the confirmation key match Go's" {
+    const cases = vectors("derive")
+    expect(cases.Len() == 3)
+    var index = 0
+    while index < cases.Len() {
+        const f = texts.Fields(cases.At(index))
+        index += 1
+        const secrets = derive(hexOf(f.At(1)), hexOf(f.At(2))) else reason {
+            panic(reason)
+        }
+        expect(secrets.code == f.At(3))
+        expect(texts.Hex(secrets.confirm) == f.At(4))
+        expect(texts.Hex(pairMac(secrets.confirm, "core", hexOf(f.At(2)))) == f.At(5))
+        expect(texts.Hex(pairMac(secrets.confirm, "screen", hexOf(f.At(2)))) == f.At(6))
+    }
+}
+
+test "sealed session messages match Go's" {
+    const cases = vectors("seal")
+    expect(cases.Len() == 6)
+    var index = 0
+    while index < cases.Len() {
+        const f = texts.Fields(cases.At(index))
+        index += 1
+        const label = texts.Lossy(hexOf(f.At(4)))
+        const peer = own Peer { ID = "" Name = "" Public = bytes.FromText("") }
+        const toCore = label == "sinty-core screen to core"
+        const made = sessionOf(
+            $peer,
+            "",
+            texts.NewList(),
+            hexOf(f.At(1)),
+            hexOf(f.At(2)),
+            toCore
+        ) else reason {
+            panic(reason)
+        }
+        var session = made
+        const counter = parse.U64(f.At(3)) else {
+            panic("counter")
+        }
+        session.sent = counter
+        const plain = hexOf(f.At(5))
+        const kind = plain.At(0) else {
+            panic("no kind")
+        }
+        const payload = plain.Slice(1, lengthOf(plain)) else {
+            panic("slice")
+        }
+        const framed = session.Seal(kind, payload) else reason {
+            panic(reason)
+        }
+        expect(texts.Hex(messageOf(framed).Payload) == f.At(6))
+    }
+}
+
+test "ids match Go's" {
+    const cases = vectors("id")
+    expect(cases.Len() == 3)
+    var index = 0
+    while index < cases.Len() {
+        const f = texts.Fields(cases.At(index))
+        index += 1
+        const made = IdentityOf(hexOf(f.At(1))) else reason {
+            panic(reason)
+        }
+        expect(texts.Hex(made.Public) == f.At(2))
+        expect(made.ID() == f.At(3))
+    }
+}

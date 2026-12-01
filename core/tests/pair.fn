@@ -1,0 +1,154 @@
+package sinty.core
+
+import gojson
+import std.bytes
+import std.collections
+import std.text
+
+fn identity() own Identity {
+    const made = NewIdentity() else reason {
+        panic(reason)
+    }
+    made
+}
+
+fn messageOf(framed bytes.Bytes) own Message {
+    var reader = NewWireReader()
+    reader.Feed(framed) else {
+        panic("cannot feed")
+    }
+    const next = reader.Next() else error {
+        panic(DescribeWire(error))
+    }
+    match next {
+        Some(found): found
+        None: panic("no whole message")
+    }
+}
+
+fn sent(&outbox collections.Queue<own bytes.Bytes>) own Message {
+    const next = outbox.Dequeue()
+    match next {
+        Some(framed): messageOf(framed)
+        None: panic("nothing was sent")
+    }
+}
+
+fn shownStep(step Result<PairStep, PairError>) String {
+    match step {
+        Ok(found): match found {
+            Wait: "wait"
+            Ask: "ask"
+            Show: "show"
+            Paired: "paired"
+        }
+        Err(error): DescribePair(error)
+    }
+}
+
+test "a screen pairs with the code it shows" {
+    const madeScreen = NewScreenPairing(identity(), "Living Room") else reason {
+        panic(reason)
+    }
+    var screen = madeScreen
+    var core = NewCorePairing(identity(), "Core")
+    expect(shownStep(core.Receive(sent(&screen.Outbox))) == "wait")
+    expect(shownStep(screen.Receive(sent(&core.Outbox))) == "show")
+    expect(text.ByteLen(screen.Code) == 6)
+    expect(shownStep(core.Receive(sent(&screen.Outbox))) == "ask")
+    expect(core.ScreenName == "Living Room")
+    expect(shownStep(core.Answer(screen.Code)) == "wait")
+    expect(shownStep(screen.Receive(sent(&core.Outbox))) == "paired")
+    expect(shownStep(core.Receive(sent(&screen.Outbox))) == "paired")
+    expect(screen.Peer.Name == "Core" && core.Peer.Name == "Living Room")
+    expect(core.Peer.ID == IdOf(core.Peer.Public))
+    expect(screen.Peer.ID == IdOf(screen.Peer.Public))
+}
+
+test "a wrong code is refused on both sides" {
+    const madeScreen = NewScreenPairing(identity(), "x") else reason {
+        panic(reason)
+    }
+    var screen = madeScreen
+    var core = NewCorePairing(identity(), "Core")
+    discard core.Receive(sent(&screen.Outbox))
+    discard screen.Receive(sent(&core.Outbox))
+    discard core.Receive(sent(&screen.Outbox))
+    var wrong = "000000"
+    if screen.Code == "000000" {
+        wrong = "000001"
+    }
+    expect(shownStep(core.Answer(wrong)) == "the code does not match")
+    expect(shownStep(screen.Receive(sent(&core.Outbox))) == "pairing was refused on the Core")
+}
+
+test "a cancelled pairing refuses the screen" {
+    const madeScreen = NewScreenPairing(identity(), "x") else reason {
+        panic(reason)
+    }
+    var screen = madeScreen
+    var core = NewCorePairing(identity(), "Core")
+    discard core.Receive(sent(&screen.Outbox))
+    discard screen.Receive(sent(&core.Outbox))
+    discard core.Receive(sent(&screen.Outbox))
+    expect(DescribePair(core.Cancel()) == "pairing was cancelled")
+    expect(shownStep(screen.Receive(sent(&core.Outbox))) == "pairing was refused on the Core")
+}
+
+test "a screen cannot swap its key after seeing the Core" {
+    const madeScreen = NewScreenPairing(identity(), "x") else reason {
+        panic(reason)
+    }
+    var screen = madeScreen
+    var core = NewCorePairing(identity(), "Core")
+    discard core.Receive(sent(&screen.Outbox))
+    discard screen.Receive(sent(&core.Outbox))
+    const reveal = sent(&screen.Outbox)
+    const read = DecodeFields(
+        reveal.Payload,
+        "pair.reveal",
+        "",
+        "Ephemeral Nonce",
+        ""
+    ) else reason {
+        panic(reason)
+    }
+    var nonce = read.Bytes("Nonce")
+    const first = nonce.At(0) else {
+        panic("no nonce")
+    }
+    const madeChanged = bytes.NewBuilder(16) else {
+        panic("builder")
+    }
+    var changed = madeChanged
+    discard changed.WriteByte(first ^ 1)
+    const rest = nonce.Slice(1, 16) else {
+        panic("slice")
+    }
+    discard changed.Write(rest)
+    const tampered = changed.Finish() else {
+        panic("finish")
+    }
+    var writer = gojson.NewWriter()
+    writer.Open()
+    writer.Key("Ephemeral")
+    writer.Bytes(read.Bytes("Ephemeral"))
+    writer.Key("Nonce")
+    writer.Bytes(tampered)
+    writer.Close()
+    const swapped = own Message { Kind = 3 Payload = compact(&writer) }
+    expect(shownStep(core.Receive(swapped)) == "the screen changed its key during pairing")
+}
+
+test "a message out of turn is refused" {
+    var core = NewCorePairing(identity(), "Core")
+    const stray = own Message { Kind = 3 Payload = bytes.FromText("{}") }
+    expect(shownStep(core.Receive(stray)) == "unexpected message")
+}
+
+test "a hello that is not JSON fails as Go fails" {
+    var core = NewCorePairing(identity(), "Core")
+    const broken = own Message { Kind = 1 Payload = bytes.FromText("{") }
+    expect(shownStep(core.Receive(broken)) == "unexpected message")
+    expect(core.Problem == "unexpected end of JSON input")
+}

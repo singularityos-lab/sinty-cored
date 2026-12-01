@@ -1,0 +1,73 @@
+package sinty.core
+
+import std.bytes
+import texts
+
+test "a frame counts its kind byte in the length" {
+    const framed = Frame(7, bytes.FromText("hi")) else error {
+        panic(DescribeWire(error))
+    }
+    expect(texts.Hex(framed) == "00000003076869")
+}
+
+test "messages come back whole from bytes cut anywhere" {
+    const one = Frame(1, bytes.FromText("first")) else {
+        panic("frame")
+    }
+    const two = Frame(14, bytes.FromText("")) else {
+        panic("frame")
+    }
+    const both = Joined(one, two) else {
+        panic("join")
+    }
+    var reader = NewWireReader()
+    var at u64 = 0
+    var kinds = ""
+    const size = lengthOf(both)
+    while at < size {
+        const piece = both.Slice(at, at + 1) else {
+            panic("slice")
+        }
+        reader.Feed(piece) else {
+            panic("feed")
+        }
+        at += 1
+        const next = reader.Next() else error {
+            panic(DescribeWire(error))
+        }
+        match next {
+            Some(found): {
+                kinds += texts.Hex(bytes.FromText(" ")) + texts.Lossy(found.Payload)
+            }
+            None: {}
+        }
+    }
+    expect(kinds == "20first20")
+    expect(reader.Buffered() == 0)
+}
+
+test "a length of zero or past the limit is refused" {
+    var reader = NewWireReader()
+    const zero = texts.FromHex("00000000") else {
+        panic("hex")
+    }
+    reader.Feed(zero) else {
+        panic("feed")
+    }
+    const read = reader.Next()
+    match read {
+        Ok(found): panic("read")
+        Err(error): expect(DescribeWire(error) == "message too large")
+    }
+    var big = NewWireReader()
+    const huge = texts.FromHex("02000001") else {
+        panic("hex")
+    }
+    big.Feed(huge) else {
+        panic("feed")
+    }
+    match big.Next() {
+        Ok(found): panic("read")
+        Err(error): expect(DescribeWire(error) == "message too large")
+    }
+}

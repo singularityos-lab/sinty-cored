@@ -1,0 +1,593 @@
+package sinty.core
+
+import crypto
+import gojson
+import std.bytes
+import std.collections
+import std.format
+import std.text
+import texts
+
+fn msgHello() u64 {
+    1
+}
+
+fn msgCore() u64 {
+    2
+}
+
+fn msgReveal() u64 {
+    3
+}
+
+fn msgConfirm() u64 {
+    4
+}
+
+fn msgReject() u64 {
+    5
+}
+
+fn msgScreenConfirm() u64 {
+    6
+}
+
+// Why a pairing ended without a peer.
+enum PairError {
+    // The code typed on the Core is not the one the screen shows.
+    WrongCode
+    // The screen changed its key during pairing.
+    Commit
+    // The other side could not prove its identity.
+    Peer
+    // Pairing was refused on the Core.
+    Rejected
+    // Pairing was cancelled on the Core.
+    Cancelled
+    // The other side sent something else than the next step; `Problem`
+    // on the pairing says what.
+    Protocol
+}
+
+// Says in words why a pairing failed, as the Go original says it.
+fn DescribePair(error PairError) String {
+    match error {
+        WrongCode: "the code does not match"
+        Commit: "the screen changed its key during pairing"
+        Peer: "the other side could not prove its identity"
+        Rejected: "pairing was refused on the Core"
+        Cancelled: "pairing was cancelled"
+        Protocol: "unexpected message"
+    }
+}
+
+// What a step of a pairing asks for next.
+enum PairStep {
+    // Nothing: wait for the next message.
+    Wait
+    // On the Core: ask the person for the code the named screen shows,
+    // and give it to `Answer`.
+    Ask
+    // On a screen: show the code in `Code`.
+    Show
+    // Both sides proved their keys; `Peer` is the other side.
+    Paired
+}
+
+fn commitment(ephemeral bytes.Bytes, nonce bytes.Bytes) own bytes.Bytes {
+    var hasher = bytes.NewSha256()
+    // The hasher takes any length; a failure leaves an empty hash that
+    // no commitment matches.
+    discard hasher.WriteText("sinty-core commit v1")
+    // As above.
+    discard hasher.WriteBytes(ephemeral)
+    // As above.
+    discard hasher.WriteBytes(nonce)
+    const sum = hasher.Finish() else {
+        return bytes.FromText("")
+    }
+    sum
+}
+
+fn bigEndian32(value u64) own bytes.Bytes {
+    const sized = bytes.NewBuilder(4) else {
+        return bytes.FromText("")
+    }
+    var out = sized
+    // Four bytes fit the builder made for them.
+    discard putBig32(&out, value)
+    const made = out.Finish() else {
+        return bytes.FromText("")
+    }
+    made
+}
+
+// Hashes the parts both sides agree on, each with its length first.
+fn Transcript(
+    label String,
+    $parts own collections.Queue<own bytes.Bytes>
+) own bytes.Bytes {
+    var hasher = bytes.NewSha256()
+    // A failed write leaves a hash no other side computes.
+    discard hasher.WriteText(label)
+    var all = parts
+    while all.Len() > 0 {
+        const next = all.Dequeue()
+        match next {
+            Some(part): {
+                // As above.
+                discard hasher.WriteBytes(bigEndian32(lengthOf(part)))
+                // As above.
+                discard hasher.WriteBytes(part)
+            }
+            None: {}
+        }
+    }
+    const sum = hasher.Finish() else {
+        return bytes.FromText("")
+    }
+    sum
+}
+
+fn sixParts(
+    screenId bytes.Bytes,
+    coreId bytes.Bytes,
+    screenEphemeral bytes.Bytes,
+    coreEphemeral bytes.Bytes,
+    screenNonce bytes.Bytes,
+    coreNonce bytes.Bytes
+) own collections.Queue<own bytes.Bytes> {
+    var parts = collections.NewQueue<own bytes.Bytes>()
+    parts.Enqueue(copiedBytes(screenId))
+    parts.Enqueue(copiedBytes(coreId))
+    parts.Enqueue(copiedBytes(screenEphemeral))
+    parts.Enqueue(copiedBytes(coreEphemeral))
+    parts.Enqueue(copiedBytes(screenNonce))
+    parts.Enqueue(copiedBytes(coreNonce))
+    parts
+}
+
+// The six digits both sides show and the key that confirms them.
+struct pairSecrets {
+    code String
+    confirm own bytes.Bytes
+}
+
+fn derive(shared bytes.Bytes, transcript bytes.Bytes) Result<own pairSecrets, String> {
+    const raw = crypto.Hkdf(shared, transcript, bytes.FromText("sinty-core code"), 4) else error {
+        return .Err(crypto.Describe(error))
+    }
+    const key = crypto.Hkdf(
+        shared,
+        transcript,
+        bytes.FromText("sinty-core confirm"),
+        32
+    ) else error {
+        return .Err(crypto.Describe(error))
+    }
+    const number = big32At(raw, 0) % 1000000
+    var digits = format.U64(number)
+    while text.ByteLen(digits) < 6 {
+        digits = "0" + digits
+    }
+    .Ok(own pairSecrets { code = digits confirm = key })
+}
+
+fn pairMac(key bytes.Bytes, role String, transcript bytes.Bytes) own bytes.Bytes {
+    const message = Joined(bytes.FromText(role), transcript) else {
+        return bytes.FromText("")
+    }
+    const sum = bytes.HmacSha256(key, message) else {
+        return bytes.FromText("")
+    }
+    sum
+}
+
+fn signedText(prefix String, transcript bytes.Bytes) own bytes.Bytes {
+    const joined = Joined(bytes.FromText(prefix), transcript) else {
+        return bytes.FromText("")
+    }
+    joined
+}
+
+fn freshNonce() Result<own bytes.Bytes, String> {
+    const made = crypto.Random(16) else error {
+        return .Err(crypto.Describe(error))
+    }
+    .Ok(made)
+}
+
+fn framed(kind u64, payload bytes.Bytes) own bytes.Bytes {
+    const made = Frame(kind, payload) else {
+        return bytes.FromText("")
+    }
+    made
+}
+
+fn compact(&writer gojson.Writer) own bytes.Bytes {
+    const written = writer.Compact() else {
+        return bytes.FromText("")
+    }
+    bytes.FromText(written)
+}
+
+fn confirmMessage(signature bytes.Bytes, mac bytes.Bytes) own bytes.Bytes {
+    var writer = gojson.NewWriter()
+    writer.Open()
+    writer.Key("Signature")
+    writer.Bytes(signature)
+    writer.Key("MAC")
+    writer.Bytes(mac)
+    writer.Close()
+    compact(&writer)
+}
+
+fn agree(key crypto.X25519Key, public bytes.Bytes) Option<own bytes.Bytes> {
+    if lengthOf(public) != 32 return .None
+    const shared = key.Agree(public) else {
+        return .None
+    }
+    .Some(shared)
+}
+
+// One pairing as the Core runs it: feed it the messages of the screen,
+// send what it leaves in `Outbox`.
+struct CorePairing {
+    me own Identity
+    name String
+    stage u64
+    // Holds the framed messages to send, in order.
+    Outbox own collections.Queue<own bytes.Bytes>
+    // Holds the name the screen gave.
+    ScreenName String
+    // Holds the screen once it is paired.
+    Peer own Peer
+    // Says what went wrong when a step failed with `Protocol`.
+    Problem String
+    screenIdentity own bytes.Bytes
+    commit own bytes.Bytes
+    ephemeral own crypto.X25519Key
+    nonce own bytes.Bytes
+    transcript own bytes.Bytes
+    secrets own pairSecrets
+
+    // Takes the next message of the screen.
+    fn Receive(&self, message Message) Result<PairStep, PairError> {
+        if self.stage == 0 return self.hello(message)
+        if self.stage == 1 return self.reveal(message)
+        if self.stage == 3 return self.confirmed(message)
+        self.Problem = "unexpected message"
+        .Err(.Protocol)
+    }
+
+    fn hello(&self, message Message) Result<PairStep, PairError> {
+        if message.Kind != msgHello() {
+            self.Problem = "unexpected message"
+            return .Err(.Protocol)
+        }
+        const read = DecodeFields(
+            message.Payload,
+            "pair.hello",
+            "Name",
+            "Identity Commit",
+            ""
+        ) else reason {
+            self.Problem = reason
+            return .Err(.Protocol)
+        }
+        self.ScreenName = read.Text("Name")
+        self.screenIdentity = read.Bytes("Identity")
+        self.commit = read.Bytes("Commit")
+        if lengthOf(self.screenIdentity) != 32 || lengthOf(self.commit) != 32 {
+            return .Err(.Peer)
+        }
+        const key = crypto.NewX25519Key() else error {
+            self.Problem = crypto.Describe(error)
+            return .Err(.Protocol)
+        }
+        self.ephemeral = key
+        const nonce = freshNonce() else reason {
+            self.Problem = reason
+            return .Err(.Protocol)
+        }
+        self.nonce = nonce
+        var writer = gojson.NewWriter()
+        writer.Open()
+        writer.Key("Name")
+        writer.Text(self.name)
+        writer.Key("Identity")
+        writer.Bytes(self.me.Public)
+        writer.Key("Ephemeral")
+        writer.Bytes(self.ephemeral.Public)
+        writer.Key("Nonce")
+        writer.Bytes(self.nonce)
+        writer.Close()
+        self.Outbox.Enqueue(framed(msgCore(), compact(&writer)))
+        self.stage = 1
+        .Ok(.Wait)
+    }
+
+    fn reveal(&self, message Message) Result<PairStep, PairError> {
+        if message.Kind != msgReveal() {
+            self.Problem = "unexpected message"
+            return .Err(.Protocol)
+        }
+        const read = DecodeFields(
+            message.Payload,
+            "pair.reveal",
+            "",
+            "Ephemeral Nonce",
+            ""
+        ) else reason {
+            self.Problem = reason
+            return .Err(.Protocol)
+        }
+        const screenEphemeral = read.Bytes("Ephemeral")
+        const screenNonce = read.Bytes("Nonce")
+        const expected = commitment(screenEphemeral, screenNonce)
+        if lengthOf(screenNonce) != 16 || !bytes.ConstantTimeEqual(expected, self.commit) {
+            return .Err(.Commit)
+        }
+        const shared = match agree(self.ephemeral, screenEphemeral) {
+            Some(found): found
+            None: {
+                return .Err(.Peer)
+            }
+        }
+        self.transcript = Transcript(
+            "sinty-core pair v1",
+            $sixParts(
+                self.screenIdentity,
+                self.me.Public,
+                screenEphemeral,
+                self.ephemeral.Public,
+                screenNonce,
+                self.nonce
+            )
+        )
+        const secrets = derive(shared, self.transcript) else reason {
+            self.Problem = reason
+            return .Err(.Protocol)
+        }
+        self.secrets = secrets
+        self.stage = 2
+        .Ok(.Ask)
+    }
+
+    // Gives the code the person typed. A wrong one refuses the screen.
+    fn Answer(&self, typed String) Result<PairStep, PairError> {
+        if self.stage != 2 {
+            self.Problem = "unexpected message"
+            return .Err(.Protocol)
+        }
+        const same = bytes.ConstantTimeEqual(
+            bytes.FromText(typed),
+            bytes.FromText(self.secrets.code)
+        )
+        if !same {
+            self.Outbox.Enqueue(framed(msgReject(), bytes.FromText("")))
+            self.stage = 9
+            return .Err(.WrongCode)
+        }
+        const signature = self.me.Sign(
+            signedText("sinty-core core ", self.transcript)
+        ) else reason {
+            self.Problem = reason
+            return .Err(.Protocol)
+        }
+        const mac = pairMac(self.secrets.confirm, "core", self.transcript)
+        self.Outbox.Enqueue(framed(msgConfirm(), confirmMessage(signature, mac)))
+        self.stage = 3
+        .Ok(.Wait)
+    }
+
+    // Gives up on the pairing, telling the screen.
+    fn Cancel(&self) PairError {
+        if self.stage == 2 {
+            self.Outbox.Enqueue(framed(msgReject(), bytes.FromText("")))
+        }
+        self.stage = 9
+        .Cancelled
+    }
+
+    fn confirmed(&self, message Message) Result<PairStep, PairError> {
+        if message.Kind != msgScreenConfirm() {
+            self.Problem = "unexpected message"
+            return .Err(.Protocol)
+        }
+        const read = DecodeFields(
+            message.Payload,
+            "pair.confirm",
+            "",
+            "Signature MAC",
+            ""
+        ) else reason {
+            self.Problem = reason
+            return .Err(.Protocol)
+        }
+        const mac = pairMac(self.secrets.confirm, "screen", self.transcript)
+        const signed = signedText("sinty-core screen ", self.transcript)
+        const proven = bytes.ConstantTimeEqual(read.Bytes("MAC"), mac) &&
+            crypto.VerifyEd25519(self.screenIdentity, signed, read.Bytes("Signature"))
+        if !proven return .Err(.Peer)
+        self.Peer = peerOf(self.ScreenName, self.screenIdentity)
+        self.stage = 4
+        .Ok(.Paired)
+    }
+}
+
+// Starts a pairing on the Core, which goes by `name`.
+fn NewCorePairing(me Identity, name String) own CorePairing {
+    const key = crypto.NewX25519Key() else {
+        panic("no randomness for a pairing key")
+    }
+    own CorePairing {
+        me = me.Copy()
+        name = text.Copy(name)
+        stage = 0
+        Outbox = collections.NewQueue<own bytes.Bytes>()
+        ScreenName = ""
+        Peer = own Peer { ID = "" Name = "" Public = bytes.FromText("") }
+        Problem = ""
+        screenIdentity = bytes.FromText("")
+        commit = bytes.FromText("")
+        ephemeral = key
+        nonce = bytes.FromText("")
+        transcript = bytes.FromText("")
+        secrets = own pairSecrets { code = "" confirm = bytes.FromText("") }
+    }
+}
+
+// One pairing as a screen runs it: send what it leaves in `Outbox`,
+// feed it the messages of the Core.
+struct ScreenPairing {
+    me own Identity
+    stage u64
+    // Holds the framed messages to send, in order.
+    Outbox own collections.Queue<own bytes.Bytes>
+    // Holds the code to show once a step says `Show`.
+    Code String
+    // Holds the Core once it is paired.
+    Peer own Peer
+    // Says what went wrong when a step failed with `Protocol`.
+    Problem String
+    ephemeral own crypto.X25519Key
+    nonce own bytes.Bytes
+    coreIdentity own bytes.Bytes
+    coreName String
+    transcript own bytes.Bytes
+    secrets own pairSecrets
+
+    // Takes the next message of the Core.
+    fn Receive(&self, message Message) Result<PairStep, PairError> {
+        if self.stage == 0 return self.core(message)
+        if self.stage == 1 return self.decided(message)
+        self.Problem = "unexpected message"
+        .Err(.Protocol)
+    }
+
+    fn core(&self, message Message) Result<PairStep, PairError> {
+        if message.Kind != msgCore() {
+            self.Problem = "unexpected message"
+            return .Err(.Protocol)
+        }
+        const read = DecodeFields(
+            message.Payload,
+            "pair.coreHello",
+            "Name",
+            "Identity Ephemeral Nonce",
+            ""
+        ) else reason {
+            self.Problem = reason
+            return .Err(.Protocol)
+        }
+        self.coreName = read.Text("Name")
+        self.coreIdentity = read.Bytes("Identity")
+        const coreNonce = read.Bytes("Nonce")
+        if lengthOf(self.coreIdentity) != 32 || lengthOf(coreNonce) != 16 {
+            return .Err(.Peer)
+        }
+        const coreEphemeral = read.Bytes("Ephemeral")
+        if lengthOf(coreEphemeral) != 32 return .Err(.Peer)
+        var writer = gojson.NewWriter()
+        writer.Open()
+        writer.Key("Ephemeral")
+        writer.Bytes(self.ephemeral.Public)
+        writer.Key("Nonce")
+        writer.Bytes(self.nonce)
+        writer.Close()
+        self.Outbox.Enqueue(framed(msgReveal(), compact(&writer)))
+        const shared = match agree(self.ephemeral, coreEphemeral) {
+            Some(found): found
+            None: {
+                return .Err(.Peer)
+            }
+        }
+        self.transcript = Transcript(
+            "sinty-core pair v1",
+            $sixParts(
+                self.me.Public,
+                self.coreIdentity,
+                self.ephemeral.Public,
+                coreEphemeral,
+                self.nonce,
+                coreNonce
+            )
+        )
+        const secrets = derive(shared, self.transcript) else reason {
+            self.Problem = reason
+            return .Err(.Protocol)
+        }
+        self.secrets = secrets
+        self.Code = text.Copy(self.secrets.code)
+        self.stage = 1
+        .Ok(.Show)
+    }
+
+    fn decided(&self, message Message) Result<PairStep, PairError> {
+        if message.Kind == msgReject() return .Err(.Rejected)
+        if message.Kind != msgConfirm() return .Err(.Peer)
+        const read = DecodeFields(
+            message.Payload,
+            "pair.confirm",
+            "",
+            "Signature MAC",
+            ""
+        ) else reason {
+            self.Problem = reason
+            return .Err(.Protocol)
+        }
+        const mac = pairMac(self.secrets.confirm, "core", self.transcript)
+        const signed = signedText("sinty-core core ", self.transcript)
+        const proven = bytes.ConstantTimeEqual(read.Bytes("MAC"), mac) &&
+            crypto.VerifyEd25519(self.coreIdentity, signed, read.Bytes("Signature"))
+        if !proven return .Err(.Peer)
+        const signature = self.me.Sign(
+            signedText("sinty-core screen ", self.transcript)
+        ) else reason {
+            self.Problem = reason
+            return .Err(.Protocol)
+        }
+        const reply = pairMac(self.secrets.confirm, "screen", self.transcript)
+        self.Outbox.Enqueue(framed(msgScreenConfirm(), confirmMessage(signature, reply)))
+        self.Peer = peerOf(self.coreName, self.coreIdentity)
+        self.stage = 2
+        .Ok(.Paired)
+    }
+}
+
+// Starts a pairing on a screen that goes by `name`; its first message is
+// already in the outbox.
+fn NewScreenPairing(me Identity, name String) Result<own ScreenPairing, String> {
+    const key = crypto.NewX25519Key() else error {
+        return .Err(crypto.Describe(error))
+    }
+    const nonce = freshNonce() else reason {
+        return .Err(reason)
+    }
+    var writer = gojson.NewWriter()
+    writer.Open()
+    writer.Key("Name")
+    writer.Text(name)
+    writer.Key("Identity")
+    writer.Bytes(me.Public)
+    writer.Key("Commit")
+    writer.Bytes(commitment(key.Public, nonce))
+    writer.Close()
+    var outbox = collections.NewQueue<own bytes.Bytes>()
+    outbox.Enqueue(framed(msgHello(), compact(&writer)))
+    .Ok(own ScreenPairing {
+        me = me.Copy()
+        stage = 0
+        Outbox = outbox
+        Code = ""
+        Peer = own Peer { ID = "" Name = "" Public = bytes.FromText("") }
+        Problem = ""
+        ephemeral = key
+        nonce = nonce
+        coreIdentity = bytes.FromText("")
+        coreName = ""
+        transcript = bytes.FromText("")
+        secrets = own pairSecrets { code = "" confirm = bytes.FromText("") }
+    })
+}

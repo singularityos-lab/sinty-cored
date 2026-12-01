@@ -1,0 +1,516 @@
+package sinty.core
+
+import crypto
+import gojson
+import std.bytes
+import std.collections
+import std.text
+import texts
+
+fn msgOpen() u64 {
+    10
+}
+
+fn msgAccept() u64 {
+    11
+}
+
+fn msgProof() u64 {
+    12
+}
+
+fn msgRefused() u64 {
+    13
+}
+
+fn msgData() u64 {
+    14
+}
+
+// Why a session could not open or a message could not be read.
+enum SessionError {
+    // The screen is not paired with the Core.
+    Untrusted
+    // The other side could not prove its identity.
+    Identity
+    // A message was changed, replayed or dropped.
+    Damaged
+    // The other side sent something else than the next step; `Problem`
+    // says what.
+    Protocol
+}
+
+// Says in words what went wrong, as the Go original says it.
+fn DescribeSession(error SessionError) String {
+    match error {
+        Untrusted: "this screen is not paired with the Core"
+        Identity: "the other side could not prove its identity"
+        Damaged: "a message was changed, replayed or dropped"
+        Protocol: "unexpected message"
+    }
+}
+
+fn channelSigned(role String, transcript bytes.Bytes) own bytes.Bytes {
+    signedText("sinty-core session " + role + " ", transcript)
+}
+
+fn channelKey(
+    shared bytes.Bytes,
+    transcript bytes.Bytes,
+    label String
+) Result<own bytes.Bytes, String> {
+    const key = crypto.Hkdf(shared, transcript, bytes.FromText(label), 32) else error {
+        return .Err(crypto.Describe(error))
+    }
+    .Ok(key)
+}
+
+fn nonceFor(counter u64) own bytes.Bytes {
+    const sized = bytes.NewBuilder(12) else {
+        return bytes.FromText("")
+    }
+    var out = sized
+    var index = 0
+    while index < 4 {
+        // Twelve bytes fit the builder made for them.
+        discard out.WriteByte(0)
+        index += 1
+    }
+    var shift u64 = 56
+    while true {
+        // As above.
+        discard out.WriteByte((counter >> shift) & 255)
+        if shift == 0 break
+        shift -= 8
+    }
+    const made = out.Finish() else {
+        return bytes.FromText("")
+    }
+    made
+}
+
+// An open session: the keys each way and how many messages went each
+// way, which names the nonce of the next one.
+struct Session {
+    // Holds the other side.
+    Peer own Peer
+    // Holds the keyboard layout a screen asked for.
+    Layout String
+    // Holds what the screen can decode and the features it speaks.
+    Codecs texts.List
+    sendKey own bytes.Bytes
+    receiveKey own bytes.Bytes
+    sent u64
+    received u64
+
+    // Seals a message of a kind and frames it for the wire.
+    fn Seal(&self, kind u64, payload bytes.Bytes) Result<own bytes.Bytes, String> {
+        const sized = bytes.NewBuilder(lengthOf(payload) + 1) else {
+            return .Err("out of memory")
+        }
+        var plain = sized
+        plain.WriteByte(kind) else {
+            return .Err("out of memory")
+        }
+        plain.Write(payload) else {
+            return .Err("out of memory")
+        }
+        const whole = plain.Finish() else {
+            return .Err("out of memory")
+        }
+        const sealed = crypto.SealGCM(
+            self.sendKey,
+            nonceFor(self.sent),
+            whole,
+            bytes.FromText("")
+        ) else error {
+            return .Err(crypto.Describe(error))
+        }
+        self.sent += 1
+        const framed = Frame(msgData(), sealed) else error {
+            return .Err(DescribeWire(error))
+        }
+        .Ok(framed)
+    }
+
+    // Opens a message that came off the wire and returns its kind and
+    // payload.
+    fn Open(&self, message Message) Result<own Message, SessionError> {
+        if message.Kind != msgData() return .Err(.Damaged)
+        const plain = crypto.OpenGCM(
+            self.receiveKey,
+            nonceFor(self.received),
+            message.Payload,
+            bytes.FromText("")
+        ) else {
+            return .Err(.Damaged)
+        }
+        const size = lengthOf(plain)
+        if size == 0 return .Err(.Damaged)
+        self.received += 1
+        const kind = plain.At(0) else {
+            return .Err(.Damaged)
+        }
+        const payload = plain.Slice(1, size) else {
+            return .Err(.Damaged)
+        }
+        .Ok(own Message { Kind = kind Payload = payload })
+    }
+}
+
+fn sessionOf(
+    $peer own Peer,
+    layout String,
+    codecs texts.List,
+    shared bytes.Bytes,
+    transcript bytes.Bytes,
+    screen bool
+) Result<own Session, String> {
+    const toCore = channelKey(shared, transcript, "sinty-core screen to core") else reason {
+        return .Err(reason)
+    }
+    const toScreen = channelKey(shared, transcript, "sinty-core core to screen") else reason {
+        return .Err(reason)
+    }
+    if screen {
+        return .Ok(own Session {
+            Peer = peer
+            Layout = text.Copy(layout)
+            Codecs = copiedList(codecs)
+            sendKey = toCore
+            receiveKey = toScreen
+            sent = 0
+            received = 0
+        })
+    }
+    .Ok(own Session {
+        Peer = peer
+        Layout = text.Copy(layout)
+        Codecs = copiedList(codecs)
+        sendKey = toScreen
+        receiveKey = toCore
+        sent = 0
+        received = 0
+    })
+}
+
+fn copiedList(list texts.List) texts.List {
+    var out = texts.NewList()
+    var index = 0
+    while index < list.Len() {
+        out.Append(text.Copy(list.At(index)))
+        index += 1
+    }
+    out
+}
+
+// Tells the Core which screens it trusts.
+contract Trusted {
+    // Returns the name a screen was paired under, or nothing when it is
+    // not paired.
+    fn NameOf(&self, id String) Option<String>
+}
+
+// A session as the Core opens it: feed it the messages of the screen,
+// send what it leaves in `Outbox`.
+struct CoreOpening {
+    me own Identity
+    stage u64
+    // Holds the framed messages to send, in order.
+    Outbox own collections.Queue<own bytes.Bytes>
+    // Says what went wrong when a step failed with `Protocol`.
+    Problem String
+    screenIdentity own bytes.Bytes
+    name String
+    layout String
+    codecs texts.List
+    shared own bytes.Bytes
+    transcript own bytes.Bytes
+
+    // Takes the `open` message of a screen; a screen it does not trust is
+    // refused.
+    fn Open(&self, message Message, &trusted Trusted) Result<void, SessionError> {
+        if self.stage != 0 || message.Kind != msgOpen() {
+            self.Problem = "unexpected message"
+            return .Err(.Protocol)
+        }
+        const read = DecodeFields(
+            message.Payload,
+            "channel.open",
+            "Layout",
+            "Identity Ephemeral Nonce",
+            "Codecs"
+        ) else reason {
+            self.Problem = reason
+            return .Err(.Protocol)
+        }
+        self.screenIdentity = read.Bytes("Identity")
+        const screenNonce = read.Bytes("Nonce")
+        if lengthOf(self.screenIdentity) != 32 || lengthOf(screenNonce) != 16 {
+            return .Err(.Identity)
+        }
+        const found = trusted.NameOf(IdOf(self.screenIdentity))
+        match found {
+            Some(name): {
+                self.name = name
+            }
+            None: {
+                self.Outbox.Enqueue(framed(msgRefused(), bytes.FromText("")))
+                self.stage = 9
+                return .Err(.Untrusted)
+            }
+        }
+        const screenEphemeral = read.Bytes("Ephemeral")
+        if lengthOf(screenEphemeral) != 32 return .Err(.Identity)
+        self.layout = read.Text("Layout")
+        self.codecs = read.List("Codecs")
+        const key = crypto.NewX25519Key() else error {
+            self.Problem = crypto.Describe(error)
+            return .Err(.Protocol)
+        }
+        const nonce = freshNonce() else reason {
+            self.Problem = reason
+            return .Err(.Protocol)
+        }
+        self.transcript = Transcript(
+            "sinty-core session v1",
+            $sixParts(
+                self.screenIdentity,
+                self.me.Public,
+                screenEphemeral,
+                key.Public,
+                screenNonce,
+                nonce
+            )
+        )
+        const signature = self.me.Sign(channelSigned("core", self.transcript)) else reason {
+            self.Problem = reason
+            return .Err(.Protocol)
+        }
+        var writer = gojson.NewWriter()
+        writer.Open()
+        writer.Key("Identity")
+        writer.Bytes(self.me.Public)
+        writer.Key("Ephemeral")
+        writer.Bytes(key.Public)
+        writer.Key("Nonce")
+        writer.Bytes(nonce)
+        writer.Key("Signature")
+        writer.Bytes(signature)
+        writer.Close()
+        self.Outbox.Enqueue(framed(msgAccept(), compact(&writer)))
+        const shared = match agree(key, screenEphemeral) {
+            Some(made): made
+            None: {
+                self.shared = bytes.FromText("")
+                self.stage = 1
+                return .Ok
+            }
+        }
+        self.shared = shared
+        self.stage = 1
+        .Ok
+    }
+
+    // Takes the screen's proof and returns the open session.
+    fn Proof(&self, message Message) Result<own Session, SessionError> {
+        if self.stage != 1 || message.Kind != msgProof() {
+            self.Problem = "unexpected message"
+            return .Err(.Protocol)
+        }
+        const read = DecodeFields(
+            message.Payload,
+            "channel.proof",
+            "",
+            "Signature",
+            ""
+        ) else reason {
+            self.Problem = reason
+            return .Err(.Protocol)
+        }
+        const signed = channelSigned("screen", self.transcript)
+        if !crypto.VerifyEd25519(self.screenIdentity, signed, read.Bytes("Signature")) {
+            return .Err(.Identity)
+        }
+        if lengthOf(self.shared) == 0 return .Err(.Identity)
+        self.stage = 2
+        const peer = own Peer {
+            ID = IdOf(self.screenIdentity)
+            Name = text.Copy(self.name)
+            Public = copiedBytes(self.screenIdentity)
+        }
+        const session = sessionOf(
+            $peer,
+            self.layout,
+            self.codecs,
+            self.shared,
+            self.transcript,
+            false
+        ) else reason {
+            self.Problem = reason
+            return .Err(.Protocol)
+        }
+        .Ok(session)
+    }
+}
+
+// Starts opening a session on the Core.
+fn NewCoreOpening(me Identity) own CoreOpening {
+    own CoreOpening {
+        me = me.Copy()
+        stage = 0
+        Outbox = collections.NewQueue<own bytes.Bytes>()
+        Problem = ""
+        screenIdentity = bytes.FromText("")
+        name = ""
+        layout = ""
+        codecs = texts.NewList()
+        shared = bytes.FromText("")
+        transcript = bytes.FromText("")
+    }
+}
+
+// A session as a screen opens it: send what it leaves in `Outbox`, then
+// feed it the Core's answer.
+struct ScreenOpening {
+    me own Identity
+    core own bytes.Bytes
+    // Holds the framed messages to send, in order.
+    Outbox own collections.Queue<own bytes.Bytes>
+    // Says what went wrong when a step failed with `Protocol`.
+    Problem String
+    ephemeral own crypto.X25519Key
+    nonce own bytes.Bytes
+    done bool
+
+    // Takes the Core's answer to the `open` message and returns the open
+    // session; the proof is left in the outbox.
+    fn Answer(&self, message Message) Result<own Session, SessionError> {
+        if self.done {
+            self.Problem = "unexpected message"
+            return .Err(.Protocol)
+        }
+        self.done = true
+        if message.Kind == msgRefused() return .Err(.Untrusted)
+        if message.Kind != msgAccept() return .Err(.Identity)
+        const parsed = DecodeFields(
+            message.Payload,
+            "channel.accept",
+            "",
+            "Identity Ephemeral Nonce Signature",
+            ""
+        )
+        const read = match parsed {
+            Ok(found): found
+            Err(reason): {
+                return .Err(.Identity)
+            }
+        }
+        const coreNonce = read.Bytes("Nonce")
+        if lengthOf(coreNonce) != 16 return .Err(.Identity)
+        const coreIdentity = read.Bytes("Identity")
+        if lengthOf(coreIdentity) != 32 || !bytes.ConstantTimeEqual(coreIdentity, self.core) {
+            return .Err(.Identity)
+        }
+        const coreEphemeral = read.Bytes("Ephemeral")
+        const transcript = Transcript(
+            "sinty-core session v1",
+            $sixParts(
+                self.me.Public,
+                coreIdentity,
+                self.ephemeral.Public,
+                coreEphemeral,
+                self.nonce,
+                coreNonce
+            )
+        )
+        if !crypto.VerifyEd25519(
+            self.core,
+            channelSigned("core", transcript),
+            read.Bytes("Signature")
+        ) {
+            return .Err(.Identity)
+        }
+        const shared = match agree(self.ephemeral, coreEphemeral) {
+            Some(made): made
+            None: {
+                return .Err(.Identity)
+            }
+        }
+        const signature = self.me.Sign(channelSigned("screen", transcript)) else reason {
+            self.Problem = reason
+            return .Err(.Protocol)
+        }
+        var writer = gojson.NewWriter()
+        writer.Open()
+        writer.Key("Signature")
+        writer.Bytes(signature)
+        writer.Close()
+        self.Outbox.Enqueue(framed(msgProof(), compact(&writer)))
+        const peer = own Peer { ID = IdOf(self.core) Name = "" Public = copiedBytes(self.core) }
+        const session = sessionOf(
+            $peer,
+            "",
+            texts.NewList(),
+            shared,
+            transcript,
+            true
+        ) else reason {
+            self.Problem = reason
+            return .Err(.Protocol)
+        }
+        .Ok(session)
+    }
+}
+
+// Starts opening a session from a screen to the Core whose public key it
+// paired with, asking for a keyboard layout and naming what it decodes.
+// A nil list of codecs is written as `null`, as Go writes it.
+fn NewScreenOpening(
+    me Identity,
+    core bytes.Bytes,
+    layout String,
+    codecs texts.List,
+    codecsNil bool
+) Result<own ScreenOpening, String> {
+    const key = crypto.NewX25519Key() else error {
+        return .Err(crypto.Describe(error))
+    }
+    const nonce = freshNonce() else reason {
+        return .Err(reason)
+    }
+    var writer = gojson.NewWriter()
+    writer.Open()
+    writer.Key("Identity")
+    writer.Bytes(me.Public)
+    writer.Key("Ephemeral")
+    writer.Bytes(key.Public)
+    writer.Key("Nonce")
+    writer.Bytes(nonce)
+    writer.Key("Layout")
+    writer.Text(layout)
+    writer.Key("Codecs")
+    if codecsNil {
+        writer.Null()
+    } else {
+        writer.OpenList()
+        var index = 0
+        while index < codecs.Len() {
+            writer.Text(codecs.At(index))
+            index += 1
+        }
+        writer.CloseList()
+    }
+    writer.Close()
+    var outbox = collections.NewQueue<own bytes.Bytes>()
+    outbox.Enqueue(framed(msgOpen(), compact(&writer)))
+    .Ok(own ScreenOpening {
+        me = me.Copy()
+        core = copiedBytes(core)
+        Outbox = outbox
+        Problem = ""
+        ephemeral = key
+        nonce = nonce
+        done = false
+    })
+}

@@ -1,0 +1,92 @@
+package sinty.core
+
+import crypto
+import std.bytes
+import std.text
+import texts
+
+// The long-lived Ed25519 key a Core or a screen is known by.
+struct Identity {
+    // Holds the 32-byte seed the key grows from.
+    Seed own bytes.Bytes
+    // Holds the public key.
+    Public own bytes.Bytes
+
+    // Returns the id others know this key by.
+    fn ID(self) String {
+        IdOf(self.Public)
+    }
+
+    // Signs a message with the key.
+    fn Sign(self, message bytes.Bytes) Result<own bytes.Bytes, String> {
+        const key = crypto.Ed25519KeyOf(self.Seed) else error {
+            return .Err(crypto.Describe(error))
+        }
+        const signed = key.Sign(message) else error {
+            return .Err(crypto.Describe(error))
+        }
+        .Ok(signed)
+    }
+
+    // Returns a copy that owns its bytes.
+    fn Copy(self) own Identity {
+        own Identity { Seed = copiedBytes(self.Seed) Public = copiedBytes(self.Public) }
+    }
+}
+
+fn copiedBytes(data bytes.Bytes) own bytes.Bytes {
+    const copied = data.Slice(0, lengthOf(data)) else {
+        return bytes.FromText("")
+    }
+    copied
+}
+
+// Grows an identity from its seed.
+fn IdentityOf(seed bytes.Bytes) Result<own Identity, String> {
+    if lengthOf(seed) != 32 return .Err("ed25519: bad seed length")
+    const key = crypto.Ed25519KeyOf(seed) else error {
+        return .Err(crypto.Describe(error))
+    }
+    .Ok(own Identity { Seed = copiedBytes(seed) Public = copiedBytes(key.Public) })
+}
+
+// Makes a new identity from fresh randomness.
+fn NewIdentity() Result<own Identity, String> {
+    const key = crypto.NewEd25519Key() else error {
+        return .Err(crypto.Describe(error))
+    }
+    .Ok(own Identity { Seed = copiedBytes(key.Seed) Public = copiedBytes(key.Public) })
+}
+
+// Names a public key: the first 16 bytes of its SHA-256, in hex.
+fn IdOf(public bytes.Bytes) String {
+    var hasher = bytes.NewSha256()
+    hasher.WriteBytes(public) else {
+        return ""
+    }
+    const sum = hasher.Finish() else {
+        return ""
+    }
+    const head = sum.Slice(0, 16) else {
+        return ""
+    }
+    texts.Hex(head)
+}
+
+// The other side of a pairing or a session.
+struct Peer {
+    // Holds the id of its key.
+    ID String
+    // Holds the name it gave.
+    Name String
+    // Holds its public key.
+    Public own bytes.Bytes
+}
+
+fn peerOf(name String, public bytes.Bytes) own Peer {
+    own Peer {
+        ID = IdOf(public)
+        Name = text.Copy(name)
+        Public = copiedBytes(public)
+    }
+}

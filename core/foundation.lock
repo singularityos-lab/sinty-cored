@@ -1,0 +1,20 @@
+format foundation.lock/v1
+root sinty.core 1.0.0
+target linux
+package crypto 0.1.1 sha256:2c7ac841d0842e56b7af64fe2b4f42439a434c3202967a3ae72bcb4babe7788e registry foundation
+package flate 0.1.0 sha256:c27b081dc87824a38e01c1075ab69d756f8d7f76d071d084018f286e7dedfa04 registry foundation
+package gojson 0.1.0 sha256:cb7c8f5094976b932aa35a3ab81e48391c149270b9352836d8fead03a870dd22 registry foundation
+package linux 0.1.36 sha256:05e958f7f9e0ed3f7fd9af3b977aa99008ecedb709e36ff7a0efd0cccbaff74d registry foundation
+package recoverycode 0.1.0 sha256:87a195f9a034200a00621b64d98c067a2e10b218796dcc898f2650758f98a5d0 registry foundation
+package texts 0.1.8 sha256:6999aabe097519d24cf86eb1a0a2dbbea285043c8decd09d258afaed91a6e938 registry foundation
+edge crypto texts
+edge flate texts
+edge gojson texts
+edge linux texts
+edge recoverycode texts
+edge sinty.core crypto
+edge sinty.core flate
+edge sinty.core gojson
+edge sinty.core linux
+edge sinty.core recoverycode
+edge sinty.core texts

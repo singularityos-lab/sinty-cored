@@ -1,0 +1,163 @@
+package sinty.core
+
+import std.bytes
+
+// The largest message the wire carries, its kind byte included.
+fn MaxMessage() u64 {
+    33554432
+}
+
+// Why bytes off the wire were refused.
+enum WireError {
+    // A message claimed a length of zero or more than `MaxMessage`.
+    TooLarge
+    // The bytes could not be put together.
+    Broken
+}
+
+// Says in words what went wrong, as the Go original says it.
+fn DescribeWire(error WireError) String {
+    match error {
+        TooLarge: "message too large"
+        Broken: "unexpected EOF"
+    }
+}
+
+// One message: its kind and what it carries.
+struct Message {
+    // Holds the kind byte.
+    Kind u64
+    // Holds the payload.
+    Payload own bytes.Bytes
+}
+
+fn putBig32(&out bytes.Builder, value u64) Result<void, WireError> {
+    var shift u64 = 24
+    while true {
+        out.WriteByte((value >> shift) & 255) else {
+            return .Err(.Broken)
+        }
+        if shift == 0 break
+        shift -= 8
+    }
+    .Ok
+}
+
+fn big32At(data bytes.Bytes, at u64) u64 {
+    var value u64 = 0
+    var index u64 = 0
+    while index < 4 {
+        const part = data.At(at + index) else {
+            return 0
+        }
+        value = (value << 8) | part
+        index += 1
+    }
+    value
+}
+
+fn lengthOf(data bytes.Bytes) u64 {
+    const size = data.Len() else {
+        return 0
+    }
+    size
+}
+
+// Frames a message: four bytes of big-endian length, counting the kind
+// byte, then the kind and the payload.
+fn Frame(kind u64, payload bytes.Bytes) Result<own bytes.Bytes, WireError> {
+    const size = lengthOf(payload)
+    if size + 1 > MaxMessage() return .Err(.TooLarge)
+    const sized = bytes.NewBuilder(size + 5) else {
+        return .Err(.Broken)
+    }
+    var out = sized
+    putBig32(&out, size + 1) else error {
+        return .Err(error)
+    }
+    out.WriteByte(kind) else {
+        return .Err(.Broken)
+    }
+    out.Write(payload) else {
+        return .Err(.Broken)
+    }
+    const made = out.Finish() else {
+        return .Err(.Broken)
+    }
+    .Ok(made)
+}
+
+// Puts messages back together from bytes as they come off a stream.
+struct WireReader {
+    pending own bytes.Bytes
+    failed bool
+
+    // Adds bytes that came off the stream.
+    fn Feed(&self, data bytes.Bytes) Result<void, WireError> {
+        const joined = Joined(self.pending, data) else {
+            return .Err(.Broken)
+        }
+        self.pending = joined
+        .Ok
+    }
+
+    // Tells how many bytes wait for the rest of their message.
+    fn Buffered(self) u64 {
+        lengthOf(self.pending)
+    }
+
+    // Returns the next whole message, or nothing until more bytes come.
+    // A bad length fails the stream for good.
+    fn Next(&self) Result<Option<own Message>, WireError> {
+        if self.failed return .Err(.TooLarge)
+        const size = lengthOf(self.pending)
+        if size < 4 return .Ok(.None)
+        const length = big32At(self.pending, 0)
+        if length == 0 || length > MaxMessage() {
+            self.failed = true
+            return .Err(.TooLarge)
+        }
+        if size - 4 < length return .Ok(.None)
+        const kind = self.pending.At(4) else {
+            return .Err(.Broken)
+        }
+        const payload = self.pending.Slice(5, 4 + length) else {
+            return .Err(.Broken)
+        }
+        const rest = self.pending.Slice(4 + length, size) else {
+            return .Err(.Broken)
+        }
+        self.pending = rest
+        .Ok(.Some(own Message { Kind = kind Payload = payload }))
+    }
+
+    // Takes back the bytes not yet read as messages, as a stream that
+    // hands them to another reader does.
+    fn Rest(&self) own bytes.Bytes {
+        const kept = replace self.pending with bytes.FromText("")
+        kept
+    }
+}
+
+// Starts reading messages.
+fn NewWireReader() own WireReader {
+    own WireReader { pending = bytes.FromText("") failed = false }
+}
+
+// Puts two byte strings one after the other.
+fn Joined(head bytes.Bytes, tail bytes.Bytes) Result<own bytes.Bytes, WireError> {
+    const sized = bytes.NewBuilder(lengthOf(head) + lengthOf(tail)) else {
+        return .Err(.Broken)
+    }
+    var out = sized
+    out.Write(head) else {
+        return .Err(.Broken)
+    }
+    out.Write(tail) else {
+        return .Err(.Broken)
+    }
+    const made = out.Finish() else {
+        return .Err(.Broken)
+    }
+    .Ok(made)
+}

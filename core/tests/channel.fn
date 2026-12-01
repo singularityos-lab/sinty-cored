@@ -1,0 +1,190 @@
+package sinty.core
+
+import std.bytes
+import std.text
+import texts
+
+struct trustedScreens implements Trusted {
+    id String
+    name String
+    all bool
+
+    fn NameOf(&self, id String) Option<String> {
+        if self.all || id == self.id return .Some(text.Copy(self.name))
+        .None
+    }
+}
+
+fn shownOpen($result Result<own Message, SessionError>) String {
+    match result {
+        Ok(found): "read"
+        Err(error): DescribeSession(error)
+    }
+}
+
+fn twoCodecs() texts.List {
+    var out = texts.NewList()
+    out.Append("H264")
+    out.Append("FWHT")
+    out
+}
+
+fn shownSession($result Result<own Session, SessionError>) String {
+    match result {
+        Ok(found): "open"
+        Err(error): DescribeSession(error)
+    }
+}
+
+test "a session carries messages both ways" {
+    const screen = identity()
+    const core = identity()
+    const madeOpening = NewScreenOpening(
+        screen,
+        core.Public,
+        "it",
+        twoCodecs(),
+        false
+    ) else reason {
+        panic(reason)
+    }
+    var opening = madeOpening
+    var accepting = NewCoreOpening(core)
+    var trusted = trustedScreens { id = screen.ID() name = "Desk" all = false }
+    accepting.Open(sent(&opening.Outbox), &trusted) else error {
+        panic(DescribeSession(error))
+    }
+    const madeScreenSide = opening.Answer(sent(&accepting.Outbox)) else error {
+        panic(DescribeSession(error))
+    }
+    var screenSide = madeScreenSide
+    const madeCoreSide = accepting.Proof(sent(&opening.Outbox)) else error {
+        panic(DescribeSession(error))
+    }
+    var coreSide = madeCoreSide
+    expect(coreSide.Peer.Name == "Desk" && coreSide.Layout == "it")
+    expect(coreSide.Codecs.Len() == 2 && coreSide.Codecs.At(1) == "FWHT")
+    expect(screenSide.Peer.ID == core.ID())
+    const first = coreSide.Seal(1, bytes.FromText("frame")) else reason {
+        panic(reason)
+    }
+    const second = coreSide.Seal(1, bytes.FromText("frame 2")) else reason {
+        panic(reason)
+    }
+    const one = screenSide.Open(messageOf(first)) else error {
+        panic(DescribeSession(error))
+    }
+    expect(one.Kind == 1 && texts.Lossy(one.Payload) == "frame")
+    const two = screenSide.Open(messageOf(second)) else error {
+        panic(DescribeSession(error))
+    }
+    expect(texts.Lossy(two.Payload) == "frame 2")
+    const back = screenSide.Seal(2, bytes.FromText("key")) else reason {
+        panic(reason)
+    }
+    const key = coreSide.Open(messageOf(back)) else error {
+        panic(DescribeSession(error))
+    }
+    expect(key.Kind == 2 && texts.Lossy(key.Payload) == "key")
+}
+
+test "a revoked screen is refused" {
+    const screen = identity()
+    const core = identity()
+    const madeOpening = NewScreenOpening(
+        screen,
+        core.Public,
+        "it",
+        twoCodecs(),
+        false
+    ) else reason {
+        panic(reason)
+    }
+    var opening = madeOpening
+    var accepting = NewCoreOpening(core)
+    var trusted = trustedScreens { id = "" name = "" all = false }
+    const refused = accepting.Open(sent(&opening.Outbox), &trusted)
+    match refused {
+        Ok: panic("admitted")
+        Err(error): expect(DescribeSession(error) == "this screen is not paired with the Core")
+    }
+    const answer = sent(&accepting.Outbox)
+    expect(shownSession(opening.Answer(answer)) == "this screen is not paired with the Core")
+}
+
+test "a screen refuses an impostor Core" {
+    const screen = identity()
+    const core = identity()
+    const impostor = identity()
+    const madeOpening = NewScreenOpening(screen, core.Public, "it", twoCodecs(), true) else reason {
+        panic(reason)
+    }
+    var opening = madeOpening
+    var accepting = NewCoreOpening(impostor)
+    var trusted = trustedScreens { id = "" name = "x" all = true }
+    accepting.Open(sent(&opening.Outbox), &trusted) else error {
+        panic(DescribeSession(error))
+    }
+    const answer = sent(&accepting.Outbox)
+    expect(shownSession(opening.Answer(answer)) == "the other side could not prove its identity")
+}
+
+test "edited and replayed messages are refused" {
+    const screen = identity()
+    const core = identity()
+    const madeOpening = NewScreenOpening(
+        screen,
+        core.Public,
+        "",
+        texts.NewList(),
+        true
+    ) else reason {
+        panic(reason)
+    }
+    var opening = madeOpening
+    var accepting = NewCoreOpening(core)
+    var trusted = trustedScreens { id = "" name = "x" all = true }
+    accepting.Open(sent(&opening.Outbox), &trusted) else error {
+        panic(DescribeSession(error))
+    }
+    expect(accepting.codecs.Len() == 0)
+    const madeScreenSide = opening.Answer(sent(&accepting.Outbox)) else error {
+        panic(DescribeSession(error))
+    }
+    var screenSide = madeScreenSide
+    const madeCoreSide = accepting.Proof(sent(&opening.Outbox)) else error {
+        panic(DescribeSession(error))
+    }
+    var coreSide = madeCoreSide
+    const sealed = coreSide.Seal(1, bytes.FromText("hi")) else reason {
+        panic(reason)
+    }
+    const message = messageOf(sealed)
+    const size = lengthOf(message.Payload)
+    const head = message.Payload.Slice(0, 3) else {
+        panic("slice")
+    }
+    const flipped = message.Payload.At(3) else {
+        panic("at")
+    }
+    const tail = message.Payload.Slice(4, size) else {
+        panic("slice")
+    }
+    const madeEdited = bytes.NewBuilder(size) else {
+        panic("builder")
+    }
+    var edited = madeEdited
+    discard edited.Write(head)
+    discard edited.WriteByte(flipped ^ 64)
+    discard edited.Write(tail)
+    const editedPayload = edited.Finish() else {
+        panic("finish")
+    }
+    const changed = own Message { Kind = 14 Payload = editedPayload }
+    expect(shownOpen(screenSide.Open(changed)) == "a message was changed, replayed or dropped")
+    const read = screenSide.Open(message) else error {
+        panic(DescribeSession(error))
+    }
+    expect(texts.Lossy(read.Payload) == "hi")
+    expect(shownOpen(screenSide.Open(message)) == "a message was changed, replayed or dropped")
+}

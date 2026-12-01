@@ -1,0 +1,197 @@
+package sinty.core
+
+import gojson
+import std.bytes
+import std.text
+import texts
+
+// The members of a JSON object read the way Go's encoding/json fills a
+// struct whose fields are strings, byte slices and string slices. A
+// member that is absent or null reads as empty.
+struct Fields {
+    names texts.List
+    values texts.List
+
+    fn find(self, name String) Option<String> {
+        var index = self.names.Len()
+        while index > 0 {
+            index -= 1
+            if self.names.At(index) == name {
+                return .Some(text.Copy(self.values.At(index)))
+            }
+        }
+        .None
+    }
+
+    // Returns a string field.
+    fn Text(self, name String) String {
+        match self.find(name) {
+            Some(value): value
+            None: ""
+        }
+    }
+
+    // Returns a byte slice field.
+    fn Bytes(self, name String) own bytes.Bytes {
+        match self.find(name) {
+            Some(value): {
+                const read = texts.FromHex(value) else {
+                    return bytes.FromText("")
+                }
+                read
+            }
+            None: bytes.FromText("")
+        }
+    }
+
+    // Returns a string slice field, one string a line.
+    fn List(self, name String) texts.List {
+        var out = texts.NewList()
+        var start = 0
+        var index = self.names.Len()
+        while index > 0 {
+            index -= 1
+            if self.names.At(index) == name {
+                start = index + 1
+                break
+            }
+        }
+        if start == 0 return out
+        var at = start
+        while at < self.names.Len() && self.names.At(at) == name + "[]" {
+            out.Append(text.Copy(self.values.At(at)))
+            at += 1
+        }
+        out
+    }
+
+    // Tells whether a string slice field was present and not null.
+    fn HasList(self, name String) bool {
+        match self.find(name) {
+            Some(value): value == "list"
+            None: false
+        }
+    }
+}
+
+fn fieldNamed(key String, names texts.List) String {
+    var index = 0
+    while index < names.Len() {
+        if gojson.Named(key, names.At(index)) return text.Copy(names.At(index))
+        index += 1
+    }
+    ""
+}
+
+fn removeField(&fields Fields, name String) void {
+    var keptNames = texts.NewList()
+    var keptValues = texts.NewList()
+    var index = 0
+    while index < fields.names.Len() {
+        const at = fields.names.At(index)
+        if at != name && at != name + "[]" {
+            keptNames.Append(text.Copy(at))
+            keptValues.Append(text.Copy(fields.values.At(index)))
+        }
+        index += 1
+    }
+    fields.names = keptNames
+    fields.values = keptValues
+}
+
+// Reads a JSON object into named fields as `json.Unmarshal` reads it into
+// the Go struct `goType`: `textNames`, `bytesNames` and `listNames` are
+// space-separated field names of type string, []byte and []string. The
+// error reads as Go's.
+fn DecodeFields(
+    payload bytes.Bytes,
+    goType String,
+    textNames String,
+    bytesNames String,
+    listNames String
+) Result<own Fields, String> {
+    const made = gojson.NewDecoder(payload) else reason {
+        return .Err(reason)
+    }
+    var decoder = made
+    var fields = own Fields { names = texts.NewList() values = texts.NewList() }
+    const textual = texts.Fields(textNames)
+    const binary = texts.Fields(bytesNames)
+    const lists = texts.Fields(listNames)
+    const short = shortType(goType)
+    const opened = decoder.Object(decoder.Root(), gojson.Top(goType))
+    match opened {
+        Some(found): {
+            var members = found
+            while members.Next(decoder) {
+                const asText = fieldNamed(members.Key, textual)
+                if asText != "" {
+                    const into = gojson.Field(short, asText, "string")
+                    match decoder.Text(members.Value, into) {
+                        Some(value): {
+                            removeField(&fields, asText)
+                            fields.names.Append(text.Copy(asText))
+                            fields.values.Append($value)
+                        }
+                        None: {}
+                    }
+                    continue
+                }
+                const asBytes = fieldNamed(members.Key, binary)
+                if asBytes != "" {
+                    const into = gojson.Field(short, asBytes, "[]uint8")
+                    if decoder.IsNull(members.Value) {
+                        removeField(&fields, asBytes)
+                        continue
+                    }
+                    match decoder.Bytes(members.Value, into) {
+                        Some(value): {
+                            removeField(&fields, asBytes)
+                            fields.names.Append(text.Copy(asBytes))
+                            fields.values.Append(texts.Hex(value))
+                        }
+                        None: {}
+                    }
+                    continue
+                }
+                const asList = fieldNamed(members.Key, lists)
+                if asList == "" continue
+                removeField(&fields, asList)
+                if decoder.IsNull(members.Value) continue
+                const into = gojson.Field(short, asList, "[]string")
+                match decoder.List(members.Value, into) {
+                    Some(found): {
+                        fields.names.Append(text.Copy(asList))
+                        fields.values.Append("list")
+                        var items = found
+                        while items.Next(decoder) {
+                            const one = gojson.Field(short, asList, "string")
+                            fields.names.Append(asList + "[]")
+                            match decoder.Text(items.Value, one) {
+                                Some(value): fields.values.Append($value)
+                                None: fields.values.Append("")
+                            }
+                        }
+                    }
+                    None: {}
+                }
+            }
+        }
+        None: {}
+    }
+    decoder.Finish() else problem {
+        return .Err(problem)
+    }
+    .Ok(fields)
+}
+
+fn shortType(goType String) String {
+    var at = text.ByteLen(goType)
+    while at > 0 {
+        if texts.ByteAt(goType, at - 1) == 46 {
+            return texts.Slice(goType, at, text.ByteLen(goType))
+        }
+        at -= 1
+    }
+    text.Copy(goType)
+}

@@ -3,3 +3,6 @@
 *.test
 *.out
 /sinty-v4l2-proxy
+/core/.foundation/
+/build/
+/.test/
