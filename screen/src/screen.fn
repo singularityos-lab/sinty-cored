@@ -1,0 +1,541 @@
+package sinty.screen
+
+import linux
+import sinty.core
+import std.bytes
+import std.collections
+import std.format
+import std.text
+import texts
+
+fn signalToken() u64 {
+    1
+}
+
+fn waitedToken() u64 {
+    2
+}
+
+// How a wait for a descriptor ended.
+enum waited {
+    Ready
+    TimedOut
+    Stopped
+}
+
+fn stopped() String {
+    "stopped"
+}
+
+// A screen of a Core: it finds the Core, pairs with it or opens a
+// session, and shows what the Core sends while it sends input back.
+struct screen {
+    terminal own core.Terminal
+    me own core.Identity
+    fixed String
+    codecs texts.List
+    poller own linux.Poller
+    signals i32
+    stopping bool
+    socket i32
+    session Option<own core.Session>
+    deadline u64
+
+    // Waits for a descriptor, taking input and signals meanwhile; a
+    // deadline of zero waits as long as it takes.
+    fn waitFor(&self, &shown surface, descriptor i32, writable bool, until u64) waited {
+        match self.watch(descriptor, writable) {
+            Ok: {}
+            Err(error): {
+                return .Ready
+            }
+        }
+        const outcome = self.waitWatched(&shown, until)
+        // The descriptor may be closed by now; nothing else is watched on it.
+        discard self.poller.Forget(descriptor)
+        outcome
+    }
+
+    fn watch(self, descriptor i32, writable bool) Result<void, linux.Error> {
+        if writable return self.poller.WatchWritable(descriptor, waitedToken(), true)
+        self.poller.Watch(descriptor, waitedToken())
+    }
+
+    fn waitWatched(&self, &shown surface, until u64) waited {
+        while true {
+            if self.stopping || shown.Gone() return .Stopped
+            var left i64 = -1
+            if until > 0 {
+                left = leftMilliseconds(until)
+            }
+            const ready = match self.poller.Wait(left) {
+                Ok(found): found
+                Err(error): {
+                    return .TimedOut
+                }
+            }
+            if ready.TimedOut return .TimedOut
+            if ready.Token == waitedToken() return .Ready
+            if ready.Token == signalToken() {
+                // Any signal that woke the watch asks this screen to end.
+                discard linux.NextSignal(self.signals)
+                self.stopping = true
+                continue
+            }
+            var events = shown.Woke(self.poller, ready.Token)
+            self.sendInput($events)
+        }
+        .TimedOut
+    }
+
+    // Waits without anything to wait for, taking input and signals.
+    fn pause(&self, &shown surface, milliseconds u64) void {
+        const ends = linux.Pipe() else {
+            return
+        }
+        // Nothing is written to the pipe, so the wait only ends in time.
+        discard self.waitFor(&shown, ends.Reader, false, nowMilliseconds() + milliseconds)
+        linux.CloseDescriptor(ends.Reader)
+        linux.CloseDescriptor(ends.Writer)
+    }
+
+    fn sendInput(&self, $events own collections.Queue<core.InputEvent>) void {
+        if events.Len() == 0 return
+        const data = core.EncodeInput($events) else {
+            return
+        }
+        self.seal(core.StreamInput(), data)
+    }
+
+    fn seal(&self, kind u64, data bytes.Bytes) void {
+        const taken = replace self.session with .None
+        var session = match taken {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        const sealed = session.Seal(kind, data)
+        self.session = .Some(session)
+        match sealed {
+            Ok(framed): {
+                // A Core that left is noticed on the next read.
+                discard linux.WriteAll(self.socket, framed)
+            }
+            Err(reason): {}
+        }
+    }
+
+    // Asks the network for Cores, taking input and signals meanwhile.
+    fn discover(&self, &shown surface) own collections.Queue<reachable> {
+        var out = collections.NewQueue<reachable>()
+        const descriptor = linux.BindInternet("0.0.0.0:0") else {
+            return out
+        }
+        // A socket that refuses broadcasts only finds no Core.
+        discard linux.AllowBroadcast(descriptor)
+        // As above, for a network that refuses the probe.
+        discard linux.SendTo(
+            descriptor,
+            "255.255.255.255:" + format.U64(core.DiscoveryPort()),
+            bytes.FromText(core.DiscoveryProbe())
+        )
+        const until = nowMilliseconds() + 2000
+        while true {
+            match self.waitFor(&shown, descriptor, false, until) {
+                Ready: {}
+                TimedOut: {
+                    break
+                }
+                Stopped: {
+                    break
+                }
+            }
+            const received = match linux.ReceiveFrom(descriptor, 512) {
+                Ok(found): found
+                Err(error): {
+                    break
+                }
+            }
+            match core.ParseDiscovery(received.Data) {
+                Some(found): {
+                    const address = hostOf(received.From) + ":" + format.U64(found.Port)
+                    out.Enqueue(reachable { ID = text.Copy(found.ID) Address = address })
+                }
+                None: {}
+            }
+        }
+        linux.CloseDescriptor(descriptor)
+        out
+    }
+
+    // Returns the address of the Core: the one given, or the first that
+    // answers on the network, with the id wanted when one is.
+    fn locate(&self, &shown surface, want String) Result<String, String> {
+        if self.fixed != "" return .Ok(text.Copy(self.fixed))
+        var found = self.discover(&shown)
+        while found.Len() > 0 {
+            match found.Dequeue() {
+                Some(one): {
+                    if want == "" || one.ID == want return .Ok(text.Copy(one.Address))
+                }
+                None: {}
+            }
+        }
+        .Err("no Sinty Core found on this network")
+    }
+
+    // Connects to an address, taking input and signals meanwhile.
+    fn dial(&self, &shown surface, address String) Result<i32, String> {
+        const descriptor = linux.ConnectInternet(address) else error {
+            return .Err("dial tcp " + address + ": " + linux.Describe(error))
+        }
+        match self.waitFor(&shown, descriptor, true, self.deadline) {
+            Ready: {}
+            TimedOut: {
+                linux.CloseDescriptor(descriptor)
+                return .Err("dial tcp " + address + ": i/o timeout")
+            }
+            Stopped: {
+                linux.CloseDescriptor(descriptor)
+                return .Err(stopped())
+            }
+        }
+        const outcome = linux.ConnectOutcome(descriptor)
+        match outcome {
+            Ok: {}
+            Err(error): {
+                linux.CloseDescriptor(descriptor)
+                return .Err("dial tcp " + address + ": connect: " + linux.Describe(error))
+            }
+        }
+        // A socket left not waiting only makes writes fail sooner.
+        discard linux.DoWait(descriptor)
+        .Ok(descriptor)
+    }
+
+    // Takes the next whole message of the Core.
+    fn next(&self, &shown surface, &reader core.WireReader) Result<own core.Message, String> {
+        while true {
+            const parsed = reader.Next() else error {
+                return .Err(core.DescribeWire(error))
+            }
+            match parsed {
+                Some(message): {
+                    return .Ok(message)
+                }
+                None: {}
+            }
+            match self.waitFor(&shown, self.socket, false, self.deadline) {
+                Ready: {}
+                TimedOut: {
+                    return .Err("read tcp: i/o timeout")
+                }
+                Stopped: {
+                    return .Err(stopped())
+                }
+            }
+            const chunk = linux.ReadSome(self.socket, 65536) else error {
+                return .Err("read: " + linux.Describe(error))
+            }
+            const size = chunk.Len() else {
+                return .Err("EOF")
+            }
+            if size == 0 return .Err("EOF")
+            reader.Feed(chunk) else error {
+                return .Err(core.DescribeWire(error))
+            }
+        }
+        .Err("EOF")
+    }
+
+    fn flush(&self, &outbox collections.Queue<own bytes.Bytes>) void {
+        while outbox.Len() > 0 {
+            match outbox.Dequeue() {
+                Some(data): {
+                    // A Core that left is noticed on the next read.
+                    discard linux.WriteAll(self.socket, data)
+                }
+                None: {}
+            }
+        }
+    }
+
+    // Finds the Core and pairs with it, or shows what it sends.
+    fn cycle(&self, &shown surface) Result<void, String> {
+        match self.terminal.Core() {
+            Ok(paired): self.showing(&shown, paired)
+            Err(reason): self.pairing(&shown)
+        }
+    }
+
+    fn connect(&self, &shown surface, want String) Result<void, String> {
+        const address = self.locate(&shown, want) else reason {
+            return .Err(reason)
+        }
+        const descriptor = self.dial(&shown, address) else reason {
+            return .Err(reason)
+        }
+        self.socket = descriptor
+        .Ok
+    }
+
+    fn disconnect(&self) void {
+        const taken = replace self.session with .None
+        discard taken
+        if self.socket >= 0 {
+            linux.CloseDescriptor(self.socket)
+        }
+        self.socket = -1
+    }
+
+    fn pairing(&self, &shown surface) Result<void, String> {
+        shown.Clear()
+        var scale = self.terminal.W / 200
+        if scale < 2 {
+            scale = 2
+        }
+        shown.Text(
+            "Looking for a Sinty Core",
+            self.terminal.W / 2,
+            self.terminal.H / 2,
+            scale,
+            4294967295
+        )
+        self.connect(&shown, "") else reason {
+            return .Err(reason)
+        }
+        const result = self.pair(&shown)
+        self.disconnect()
+        result
+    }
+
+    fn pair(&self, &shown surface) Result<void, String> {
+        const made = core.NewScreenPairing(self.me, self.terminal.Name) else reason {
+            return .Err(reason)
+        }
+        var pairing = made
+        var reader = core.NewWireReader()
+        self.flush(&pairing.Outbox)
+        while true {
+            const message = self.next(&shown, &reader) else reason {
+                shown.PairingFailed(&self.terminal)
+                return .Err(reason)
+            }
+            const step = pairing.Receive(message)
+            self.flush(&pairing.Outbox)
+            match step {
+                Ok(found): {
+                    match found {
+                        Show: shown.ShowCode(&self.terminal, pairing.Code)
+                        Paired: {
+                            return shown.Paired(&self.terminal, &pairing.Peer)
+                        }
+                        Wait: {}
+                        Ask: {}
+                    }
+                }
+                Err(error): {
+                    shown.PairingFailed(&self.terminal)
+                    return .Err(core.DescribePair(error))
+                }
+            }
+        }
+        .Ok
+    }
+
+    fn showing(&self, &shown surface, paired core.Peer) Result<void, String> {
+        self.connect(&shown, paired.ID) else reason {
+            return .Err(reason)
+        }
+        const result = self.open(&shown, paired)
+        self.disconnect()
+        result
+    }
+
+    fn open(&self, &shown surface, paired core.Peer) Result<void, String> {
+        var reader = core.NewWireReader()
+        self.handshake(&shown, paired, &reader) else reason {
+            return .Err(reason)
+        }
+        self.show(&shown, &reader)
+    }
+
+    // Opens a session with the Core on the socket; the reader keeps what
+    // came after the answer.
+    fn handshake(
+        &self,
+        &shown surface,
+        paired core.Peer,
+        &reader core.WireReader
+    ) Result<void, String> {
+        const made = core.NewScreenOpening(
+            self.me,
+            paired.Public,
+            self.terminal.Layout,
+            self.terminal.Features(),
+            false
+        ) else reason {
+            return .Err(reason)
+        }
+        var opening = made
+        self.flush(&opening.Outbox)
+        const answer = self.next(&shown, &reader) else reason {
+            return .Err(reason)
+        }
+        const opened = opening.Answer(answer)
+        self.flush(&opening.Outbox)
+        const session = match opened {
+            Ok(found): found
+            Err(error): {
+                return self.refused(&shown, paired, error, opening.Problem)
+            }
+        }
+        self.session = .Some(session)
+        .Ok
+    }
+
+    fn refused(
+        &self,
+        &shown surface,
+        paired core.Peer,
+        error core.SessionError,
+        problem String
+    ) Result<void, String> {
+        const reason = core.DescribeSession(error)
+        match error {
+            Untrusted: {
+                var copied = core.Peer {
+                    ID = text.Copy(paired.ID)
+                    Name = text.Copy(paired.Name)
+                    Public = core.CopiedBytes(paired.Public)
+                }
+                shown.Removed(&self.terminal, &copied)
+                // A screen with nothing kept pairs again all the same.
+                discard self.terminal.Forget()
+            }
+            Protocol: {
+                return .Err(reason + ": " + problem)
+            }
+            Identity: {}
+            Damaged: {}
+        }
+        .Err(reason)
+    }
+
+    fn decoders(self) Option<own core.ScreenDecoders> {
+        if self.codecs.Len() == 0 return .None
+        .Some(own hardwareDecoders { codecs = copied(self.codecs) })
+    }
+
+    fn show(&self, &shown surface, &reader core.WireReader) Result<void, String> {
+        const made = core.NewScreenView(self.decoders()) else reason {
+            return .Err(reason)
+        }
+        var viewer = made
+        const result = self.frames(&shown, &reader, &viewer)
+        if viewer.CodecsFailed {
+            self.terminal.Codecs = texts.NewList()
+        }
+        viewer.Close()
+        result
+    }
+
+    fn frames(
+        &self,
+        &shown surface,
+        &reader core.WireReader,
+        &viewer core.ScreenView
+    ) Result<void, String> {
+        while true {
+            const sealed = self.next(&shown, &reader) else reason {
+                return .Err(reason)
+            }
+            const message = self.opened(sealed) else reason {
+                return .Err(reason)
+            }
+            const step = shown.Received(
+                &viewer,
+                &self.terminal,
+                message.Kind,
+                message.Payload
+            ) else reason {
+                return .Err(reason)
+            }
+            if step.Ended return .Err("EOF")
+            if step.Drawn {
+                shown.Shown(step.Width, step.Height)
+            }
+            if step.Shown {
+                self.seal(core.StreamShown(), bytes.FromText(""))
+            }
+        }
+        .Ok
+    }
+
+    fn opened(&self, sealed core.Message) Result<own core.Message, String> {
+        const taken = replace self.session with .None
+        var session = match taken {
+            Some(found): found
+            None: {
+                return .Err("EOF")
+            }
+        }
+        const result = session.Open(sealed)
+        self.session = .Some(session)
+        match result {
+            Ok(found): .Ok(found)
+            Err(error): .Err(core.DescribeSession(error))
+        }
+    }
+
+    // Goes on finding the Core and showing it every two seconds, until a
+    // signal or the surface ends it.
+    fn Run(&self, &shown surface) void {
+        if !shown.Watch(self.poller) {
+            note("input: cannot watch the devices")
+        }
+        while !self.stopping && !shown.Gone() {
+            match self.cycle(&shown) {
+                Ok: {}
+                Err(reason): {
+                    if reason != stopped() {
+                        note(reason)
+                    }
+                }
+            }
+            if self.stopping || shown.Gone() break
+            self.pause(&shown, 2000)
+        }
+    }
+}
+
+// Makes a screen that watches the termination signals.
+fn newScreen(
+    $terminal own core.Terminal,
+    me core.Identity,
+    fixed String,
+    codecs texts.List
+) Result<own screen, String> {
+    const signals = linux.WatchSignals("15 2") else error {
+        return .Err("signals: " + linux.Describe(error))
+    }
+    const poller = linux.NewPoller() else error {
+        return .Err("poller: " + linux.Describe(error))
+    }
+    poller.Watch(signals, signalToken()) else error {
+        return .Err("signals: " + linux.Describe(error))
+    }
+    .Ok(own screen {
+        terminal = terminal
+        me = me.Copy()
+        fixed = text.Copy(fixed)
+        codecs = copied(codecs)
+        poller = poller
+        signals = signals
+        stopping = false
+        socket = -1
+        session = .None
+        deadline = 0
+    })
+}

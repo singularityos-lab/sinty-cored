@@ -1,8 +1,8 @@
 /sinty-cored
 /sinty-screen
-*.test
-*.out
 /sinty-v4l2-proxy
+/.foundation/
 /core/.foundation/
+/screen/.foundation/
 /build/
 /.test/

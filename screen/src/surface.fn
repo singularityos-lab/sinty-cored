@@ -1,0 +1,254 @@
+package sinty.screen
+
+import linux
+import sinty.core
+import std.bytes
+import std.collections
+
+// The first token a surface watches its descriptors with.
+fn surfaceToken() u64 {
+    100
+}
+
+// What a screen shows the Core on and takes input from.
+contract surface extends core.ScreenDisplay {
+    // Watches its descriptors on a poller, from `surfaceToken` on.
+    fn Watch(&self, poller linux.Poller) bool
+    // Handles a descriptor that woke and returns the input for the Core.
+    fn Woke(&self, poller linux.Poller, token u64) own collections.Queue<core.InputEvent>
+    // Tells whether it was closed.
+    fn Gone(self) bool
+    // Takes note that a frame of a size is shown.
+    fn Shown(&self, width u64, height u64) void
+    // Shows the code to type on the Core.
+    fn ShowCode(&self, &terminal core.Terminal, code String) void
+    // Says that pairing did not finish.
+    fn PairingFailed(&self, &terminal core.Terminal) void
+    // Keeps the Core a pairing ended with and says so.
+    fn Paired(&self, &terminal core.Terminal, &paired core.Peer) Result<void, String>
+    // Says that the Core no longer trusts this screen.
+    fn Removed(&self, &terminal core.Terminal, &paired core.Peer) void
+    // Draws what the Core sent.
+    fn Received(
+        &self,
+        &viewer core.ScreenView,
+        &terminal core.Terminal,
+        kind u64,
+        data bytes.Bytes
+    ) Result<core.ViewStep, String>
+}
+
+// A framebuffer with the keyboards and pointers this screen took.
+struct framebuffer implements surface {
+    display own core.Display
+    pointer own core.Pointer
+    devices own collections.Queue<own core.InputDevice>
+
+    fn Clear(&self) void {
+        self.display.Clear()
+    }
+
+    fn Text(&self, line String, cx i64, cy i64, scale i64, color u32) void {
+        self.display.Text(line, cx, cy, scale, color)
+    }
+
+    fn Draw(&self, pixels bytes.Bytes, width u64, height u64) void {
+        self.display.Draw(pixels, width, height)
+    }
+
+    fn Watch(&self, poller linux.Poller) bool {
+        var count = self.devices.Len()
+        while count > 0 {
+            count -= 1
+            const next = match self.devices.Dequeue() {
+                Some(found): found
+                None: {
+                    return false
+                }
+            }
+            const id = u64.From(next.Id) else {
+                self.devices.Enqueue($next)
+                return false
+            }
+            const watched = poller.Watch(next.Descriptor(), surfaceToken() + id)
+            self.devices.Enqueue($next)
+            match watched {
+                Ok: {}
+                Err(error): {
+                    return false
+                }
+            }
+        }
+        true
+    }
+
+    fn Woke(&self, poller linux.Poller, token u64) own collections.Queue<core.InputEvent> {
+        var out = collections.NewQueue<core.InputEvent>()
+        var count = self.devices.Len()
+        while count > 0 {
+            count -= 1
+            const next = match self.devices.Dequeue() {
+                Some(found): found
+                None: {
+                    return out
+                }
+            }
+            const id = u64.From(next.Id) else {
+                self.devices.Enqueue($next)
+                continue
+            }
+            if surfaceToken() + id != token {
+                self.devices.Enqueue($next)
+                continue
+            }
+            match next.Read() {
+                Ok(read): {
+                    self.feed($read, &out)
+                    self.devices.Enqueue($next)
+                }
+                Err(reason): {
+                    // A device that went away is only left behind.
+                    discard poller.Forget(next.Descriptor())
+                }
+            }
+        }
+        out
+    }
+
+    fn feed(
+        &self,
+        $read own collections.Queue<core.RawInput>,
+        &out collections.Queue<core.InputEvent>
+    ) void {
+        var raw = read
+        while raw.Len() > 0 {
+            const one = match raw.Dequeue() {
+                Some(found): found
+                None: {
+                    return
+                }
+            }
+            var events = self.pointer.Feed(one.Device, one.Kind, one.Code, one.Value)
+            while events.Len() > 0 {
+                match events.Dequeue() {
+                    Some(event): out.Enqueue(event)
+                    None: {}
+                }
+            }
+        }
+    }
+
+    fn Gone(self) bool {
+        false
+    }
+
+    fn Shown(&self, width u64, height u64) void {
+        const wide = i64.From(width) else {
+            return
+        }
+        const high = i64.From(height) else {
+            return
+        }
+        self.pointer.SetFit(self.display.FitFor(wide, high))
+    }
+
+    fn ShowCode(&self, &terminal core.Terminal, code String) void {
+        terminal.ShowCode(&self.display, code)
+    }
+
+    fn PairingFailed(&self, &terminal core.Terminal) void {
+        terminal.PairingFailed(&self.display)
+    }
+
+    fn Paired(&self, &terminal core.Terminal, &paired core.Peer) Result<void, String> {
+        terminal.Paired(&self.display, paired)
+    }
+
+    fn Removed(&self, &terminal core.Terminal, &paired core.Peer) void {
+        terminal.Removed(&self.display, paired)
+    }
+
+    fn Received(
+        &self,
+        &viewer core.ScreenView,
+        &terminal core.Terminal,
+        kind u64,
+        data bytes.Bytes
+    ) Result<core.ViewStep, String> {
+        viewer.Received(&self.display, terminal, kind, data)
+    }
+
+    fn close(&self) void {
+        self.display.Close()
+    }
+}
+
+// A window of the running desktop.
+struct window implements surface {
+    shown own core.WaylandWindow
+    failed bool
+
+    fn Clear(&self) void {
+        self.shown.Clear()
+    }
+
+    fn Text(&self, line String, cx i64, cy i64, scale i64, color u32) void {
+        self.shown.Text(line, cx, cy, scale, color)
+    }
+
+    fn Draw(&self, pixels bytes.Bytes, width u64, height u64) void {
+        self.shown.Draw(pixels, width, height)
+    }
+
+    fn Watch(&self, poller linux.Poller) bool {
+        match poller.Watch(self.shown.Descriptor(), surfaceToken()) {
+            Ok: true
+            Err(error): false
+        }
+    }
+
+    fn Woke(&self, poller linux.Poller, token u64) own collections.Queue<core.InputEvent> {
+        match self.shown.Dispatch() {
+            Ok: {}
+            Err(reason): {
+                note("window: " + reason)
+                self.failed = true
+                // The window is closed below; the descriptor goes with it.
+                discard poller.Forget(self.shown.Descriptor())
+            }
+        }
+        self.shown.TakeInput()
+    }
+
+    fn Gone(self) bool {
+        self.failed || self.shown.Closed()
+    }
+
+    fn Shown(&self, width u64, height u64) void {}
+
+    fn ShowCode(&self, &terminal core.Terminal, code String) void {
+        terminal.ShowCode(&self.shown, code)
+    }
+
+    fn PairingFailed(&self, &terminal core.Terminal) void {
+        terminal.PairingFailed(&self.shown)
+    }
+
+    fn Paired(&self, &terminal core.Terminal, &paired core.Peer) Result<void, String> {
+        terminal.Paired(&self.shown, paired)
+    }
+
+    fn Removed(&self, &terminal core.Terminal, &paired core.Peer) void {
+        terminal.Removed(&self.shown, paired)
+    }
+
+    fn Received(
+        &self,
+        &viewer core.ScreenView,
+        &terminal core.Terminal,
+        kind u64,
+        data bytes.Bytes
+    ) Result<core.ViewStep, String> {
+        viewer.Received(&self.shown, terminal, kind, data)
+    }
+}

@@ -1,0 +1,238 @@
+package sinty.screen
+
+import gojson
+import linux
+import std.bytes
+import std.collections
+import std.io
+import std.text
+import texts
+
+// Writes an event as one line of JSON on standard output; false when
+// nobody reads it any more.
+fn emit(writer gojson.Writer) bool {
+    const line = writer.Compact() else {
+        return false
+    }
+    match io.WriteStdoutText(line + "\n") {
+        Ok: true
+        Err(error): false
+    }
+}
+
+// Writes `{"event":...}` with nothing else.
+fn emitEvent(name String) bool {
+    var writer = gojson.NewWriter()
+    writer.Open()
+    writer.Key("event")
+    writer.Text(name)
+    writer.Close()
+    emit(writer)
+}
+
+// Tells that a cast ended, with the error when there was one, and
+// returns the exit code.
+fn ended(reason String) i32 {
+    if reason == "" || reason == "EOF" || reason == stopped() {
+        if !emitEvent("ended") return 1
+        return 0
+    }
+    var writer = gojson.NewWriter()
+    writer.Open()
+    writer.Key("error")
+    writer.Text(reason)
+    writer.Key("event")
+    writer.Text("ended")
+    writer.Close()
+    // The exit code tells the failure when nobody reads the event.
+    discard emit(writer)
+    1
+}
+
+// Tells that the window of a cast was closed.
+fn closedCast() i32 {
+    var writer = gojson.NewWriter()
+    writer.Open()
+    writer.Key("event")
+    writer.Text("ended")
+    writer.Key("reason")
+    writer.Text("closed")
+    writer.Close()
+    if !emit(writer) return 1
+    0
+}
+
+// Reads the commands that come on standard input, one JSON object a
+// line.
+struct commands {
+    pending own bytes.Bytes
+    lines own collections.Queue<String>
+    // Tells that standard input ended.
+    Ended bool
+
+    // Reads what standard input has, splitting it into lines.
+    fn Read(&self) void {
+        const chunk = linux.ReadSome(0, 65536) else error {
+            if !linux.NothingYet(error) {
+                self.Ended = true
+            }
+            return
+        }
+        const size = chunk.Len() else {
+            self.Ended = true
+            return
+        }
+        if size == 0 {
+            self.Ended = true
+            return
+        }
+        const joined = texts.Lossy(self.pending) + texts.Lossy(chunk)
+        var start u64 = 0
+        var index u64 = 0
+        while index < text.ByteLen(joined) {
+            if texts.ByteAt(joined, index) == 10 {
+                self.lines.Enqueue(texts.Slice(joined, start, index))
+                start = index + 1
+            }
+            index += 1
+        }
+        self.pending = bytes.FromText(texts.Slice(joined, start, text.ByteLen(joined)))
+    }
+
+    // Takes the next whole line.
+    fn Next(&self) Option<String> {
+        self.lines.Dequeue()
+    }
+}
+
+fn newCommands() own commands {
+    // Without it a read of standard input would wait for a line.
+    discard linux.DoNotWait(0)
+    own commands {
+        pending = bytes.FromText("")
+        lines = collections.NewQueue<String>()
+        Ended = false
+    }
+}
+
+// A command read from standard input; absent members read as empty.
+struct command {
+    Cmd String
+    ID String
+    Core String
+    State String
+    Output String
+    Side String
+    Screen String
+    Start i64
+    End i64
+    On bool
+}
+
+fn parseCommand(line String, goType String) Option<command> {
+    const made = gojson.NewDecoder(bytes.FromText(line)) else {
+        return .None
+    }
+    var decoder = made
+    var out = command {
+        Cmd = ""
+        ID = ""
+        Core = ""
+        State = ""
+        Output = ""
+        Side = ""
+        Screen = ""
+        Start = 0
+        End = 0
+        On = false
+    }
+    const short = "command"
+    match decoder.Object(decoder.Root(), gojson.Top(goType)) {
+        Some(found): {
+            var members = found
+            while members.Next(decoder) {
+                const value = members.Value
+                if gojson.Named(members.Key, "start") || gojson.Named(members.Key, "end") {
+                    var name = "End"
+                    if gojson.Named(members.Key, "start") {
+                        name = "Start"
+                    }
+                    match decoder.Int(value, gojson.Field(short, name, "int"), 64) {
+                        Some(number): {
+                            if name == "Start" {
+                                out.Start = number
+                            }
+                            if name == "End" {
+                                out.End = number
+                            }
+                        }
+                        None: {}
+                    }
+                    continue
+                }
+                if gojson.Named(members.Key, "on") {
+                    match decoder.Bool(value, gojson.Field(short, "On", "bool")) {
+                        Some(flag): {
+                            out.On = flag
+                        }
+                        None: {}
+                    }
+                    continue
+                }
+                textField(&decoder, members.Key, value, &out)
+            }
+        }
+        None: {}
+    }
+    match decoder.Finish() {
+        Ok: .Some(out)
+        Err(reason): .None
+    }
+}
+
+fn textField(&decoder gojson.Decoder, key String, value gojson.Value, &out command) void {
+    const names = texts.Fields("cmd id core state output side screen")
+    const fields = texts.Fields("Cmd ID Core State Output Side Screen")
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        const field = fields.At(index)
+        index += 1
+        if !gojson.Named(key, name) continue
+        const read = match decoder.Text(value, gojson.Field("command", field, "string")) {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        if name == "cmd" {
+            out.Cmd = read
+            return
+        }
+        if name == "id" {
+            out.ID = read
+            return
+        }
+        if name == "core" {
+            out.Core = read
+            return
+        }
+        if name == "state" {
+            out.State = read
+            return
+        }
+        if name == "output" {
+            out.Output = read
+            return
+        }
+        if name == "side" {
+            out.Side = read
+            return
+        }
+        if name == "screen" {
+            out.Screen = read
+            return
+        }
+        return
+    }
+}

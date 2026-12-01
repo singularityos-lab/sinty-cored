@@ -1,0 +1,298 @@
+package sinty.screen
+
+import flags
+import gojson
+import linux
+import sinty.core
+import sintysystem
+import std.fs
+import std.io
+import std.text
+import sysfiles
+import texts
+import v4l2
+
+fn note(message String) void {
+    // Nothing can be done about a standard error that is closed.
+    discard io.WriteStderrText("sinty-screen: " + message + "\n")
+}
+
+fn fatal(message String) i32 {
+    note(message)
+    1
+}
+
+fn options() flags.Set {
+    var program = sysfiles.ProgramName()
+    if program == "" {
+        program = "sinty-screen"
+    }
+    var set = flags.NewSet(program)
+    set.String("state", "/var/lib/sinty-screen", "identity and paired Core")
+    set.String("fb", "/dev/fb0", "framebuffer to draw on")
+    set.String("input", "/dev/input", "directory with keyboards and pointers")
+    set.String("name", "", "name shown on the Core, the host name when empty")
+    set.String("layout", "us", "keyboard layout of this screen")
+    set.String("core", "", "address of the Core, found on the network when empty")
+    set.Bool("pair", false, "forget the paired Core and pair again")
+    set.String("size", "", "draw into a plain file of this size, as WIDTHxHEIGHT")
+    set.String(
+        "codecs",
+        "/dev",
+        "directory with the video codec devices, none when empty"
+    )
+    set.String(
+        "codec-helper",
+        v4l2.DefaultHelper(),
+        "helper that reaches codecs behind a vendor V4L2 library, none when empty"
+    )
+    set.Bool("window", false, "show the Core in a window of the running desktop")
+    set.Bool("id", false, "print the id of this screen and exit")
+    set.String(
+        "core-id",
+        "",
+        "with -core-key, trust this Core without a pairing code and exit"
+    )
+    set.String("core-name", "", "name of the Core given with -core-id")
+    set.String("core-key", "", "base64 public key of the Core given with -core-id")
+    set.Bool(
+        "edges",
+        false,
+        "hand this desktop's pointer and keyboard to the Cores placed beside its outputs, " +
+        "driven by commands on standard input"
+    )
+    set.Bool(
+        "cast-serve",
+        false,
+        "show one window of this desktop on another device, which is named on standard input"
+    )
+    set.Bool("cast-show", false, "show in a window a window cast from another device")
+    set.String(
+        "app",
+        "",
+        "with -cast-serve, the app id of the window to cast; " +
+        "with -cast-show, the app id of the window shown"
+    )
+    set.Int("pid", 0, "with -cast-serve, the process of the window to cast, any when zero")
+    set.String("listen", ":0", "with -cast-serve, where to wait for the other device")
+    set.String("title", "", "with -cast-show, the title of the window")
+    set.String("window-size", "", "with -cast-show, the size of the window, as WIDTHxHEIGHT")
+    set.String(
+        "cast-key",
+        "",
+        "with -cast-show, base64 public key of the device that casts"
+    )
+    set
+}
+
+// Returns the name of the computer: /etc/hostname, or the kernel's.
+fn hostname() String {
+    match fs.ReadTextSync("/etc/hostname", 65536) {
+        Ok(found): {
+            const trimmed = texts.TrimSpace(found)
+            if trimmed != "" return text.Copy(trimmed)
+        }
+        Err(error): {}
+    }
+    linux.HostName()
+}
+
+// A width and a height read from WIDTHxHEIGHT.
+struct sized {
+    Width i64
+    Height i64
+}
+
+// Reads WIDTHxHEIGHT as `fmt.Sscanf` reads "%dx%d": what follows the
+// height is ignored.
+fn parseSize(value String) Option<sized> {
+    const cross = match text.Find(value, "x") {
+        Some(found): found
+        None: {
+            return .None
+        }
+    }
+    const rest = texts.Slice(value, cross + 1, text.ByteLen(value))
+    var end u64 = 0
+    while end < text.ByteLen(rest) && texts.IsDigit(texts.ByteAt(rest, end)) {
+        end += 1
+    }
+    const width = match texts.ParseUnsigned(texts.Slice(value, 0, cross), 10, 63) {
+        Ok(found): found
+        Err(reason): {
+            return .None
+        }
+    }
+    const height = match texts.ParseUnsigned(texts.Slice(rest, 0, end), 10, 63) {
+        Ok(found): found
+        Err(reason): {
+            return .None
+        }
+    }
+    const wide = i64.From(width) else {
+        return .None
+    }
+    const high = i64.From(height) else {
+        return .None
+    }
+    if wide <= 0 || high <= 0 return .None
+    .Some(sized { Width = wide Height = high })
+}
+
+fn openDisplay(path String, size String) Result<own core.Display, String> {
+    if size == "" return core.OpenDisplay(path)
+    const parsed = match parseSize(size) {
+        Some(found): found
+        None: {
+            return .Err("size " + texts.Quoted(size) + " is not WIDTHxHEIGHT")
+        }
+    }
+    core.OpenSizedDisplay(path, parsed.Width, parsed.Height)
+}
+
+// Loads the identity of this screen, starting a new one when the seal
+// is broken for good.
+fn loadIdentity(state String) Result<own core.Identity, String> {
+    var store = core.NewStore(state, sintysystem.NewHelperTPM(core.PathIn(state, "tpm")))
+    var result = store.Load()
+    if brokenSeal(result) {
+        note("identity: " + describeLoad(result) + ", this screen has to be paired again")
+        result = store.Recover()
+    }
+    const kept = result else error {
+        return .Err("identity: " + core.DescribeVault(error))
+    }
+    .Ok(kept.Identity.Copy())
+}
+
+fn brokenSeal(result Result<own core.Kept, core.VaultError>) bool {
+    match result {
+        Ok(kept): false
+        Err(error): core.SealIsBroken(error)
+    }
+}
+
+fn describeLoad(result Result<own core.Kept, core.VaultError>) String {
+    match result {
+        Ok(kept): ""
+        Err(error): core.DescribeVault(error)
+    }
+}
+
+fn adopt(state String, id String, name String, key String) i32 {
+    const public = gojson.DecodeBase64(key) else reason {
+        return fatal("core key: " + reason)
+    }
+    const term = core.NewTerminal("", "", state)
+    const peer = core.Peer { ID = text.Copy(id) Name = text.Copy(name) Public = public }
+    term.Adopt(peer) else reason {
+        return fatal("core: " + reason)
+    }
+    0
+}
+
+fn main(arguments [String]) i32 {
+    var given = texts.NewList()
+    for value in arguments {
+        given.Append(text.Copy(value))
+    }
+    var set = options()
+    const outcome = set.Parse(given)
+    if outcome.Help {
+        // Nothing can be done about a standard error that is closed.
+        discard io.WriteStderrText(set.Usage())
+        return 0
+    }
+    if outcome.Failure != "" {
+        // Nothing can be done about a standard error that is closed.
+        discard io.WriteStderrText(outcome.Failure + "\n" + set.Usage())
+        return 2
+    }
+    var name = set.Text("name")
+    if name == "" {
+        name = hostname()
+    }
+    if set.On("edges") return serveEdges(name, set.Text("layout"))
+    if set.On("cast-serve") {
+        return serveCast(set.Text("app"), set.Number("pid"), set.Text("listen"))
+    }
+    if set.On("cast-show") {
+        return showCast(
+            set.Text("core"),
+            set.Text("cast-key"),
+            set.Text("title"),
+            set.Text("app"),
+            set.Text("window-size"),
+            set.Text("layout")
+        )
+    }
+    const state = set.Text("state")
+    const me = loadIdentity(state) else reason {
+        return fatal(reason)
+    }
+    if set.On("id") {
+        // Nothing can be done about a standard output that is closed.
+        discard io.WriteStdoutText(me.ID() + "\n")
+        return 0
+    }
+    if set.Text("core-key") != "" {
+        return adopt(state, set.Text("core-id"), set.Text("core-name"), set.Text("core-key"))
+    }
+    var term = core.NewTerminal(name, set.Text("layout"), state)
+    if set.On("window") return showWindow($term, me, set.Text("core"))
+    showFramebuffer($term, me, set)
+}
+
+fn showFramebuffer($term own core.Terminal, me core.Identity, set flags.Set) i32 {
+    var terminal = term
+    const display = openDisplay(set.Text("fb"), set.Text("size")) else reason {
+        return fatal("display: " + reason)
+    }
+    terminal.W = display.W
+    terminal.H = display.H
+    const codecs = foundDecoders(set.Text("codecs"), set.Text("codec-helper"))
+    terminal.Codecs = decoderNames(codecs)
+    if set.On("pair") {
+        // A screen with nothing kept pairs all the same.
+        discard terminal.Forget()
+    }
+    var pointer = core.NewPointer(display.W, display.H)
+    const devices = core.OpenInputs(set.Text("input"), &pointer)
+    var shown = own framebuffer { display = display pointer = pointer devices = devices }
+    const made = newScreen($terminal, me, set.Text("core"), codecs) else reason {
+        return fatal(reason)
+    }
+    var running = made
+    running.Run(&shown)
+    shown.Clear()
+    shown.close()
+    0
+}
+
+fn showWindow($term own core.Terminal, me core.Identity, fixed String) i32 {
+    var terminal = term
+    var title = "Sinty Core"
+    match terminal.Core() {
+        Ok(paired): {
+            if paired.Name != "" {
+                title = text.Copy(paired.Name)
+            }
+        }
+        Err(reason): {}
+    }
+    const socket = core.WaylandSocket()
+    const opened = core.OpenWindow(socket, title, "dev.sinty.Screen", 1280, 720) else reason {
+        return fatal("window: " + reason)
+    }
+    const size = opened.Size()
+    terminal.W = size.Width
+    terminal.H = size.Height
+    var shown = own window { shown = opened failed = false }
+    const made = newScreen($terminal, me, fixed, texts.NewList()) else reason {
+        return fatal(reason)
+    }
+    var running = made
+    running.Run(&shown)
+    shown.shown.Close()
+    0
+}

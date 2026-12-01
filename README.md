@@ -87,7 +87,9 @@ Screens connect on TCP port 7412 and look for the Core on UDP port 7413.
 ```sh
 make
 make test
+make check
 make install DESTDIR=...
 ```
 
-Requires Go >= 1.25 and Linux. The tests need `dbus-daemon`.
+Written in [Foundation](https://lang.foundation). Requires the Foundation SDK
+and Linux.

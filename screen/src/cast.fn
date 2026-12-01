@@ -1,0 +1,781 @@
+package sinty.screen
+
+import gojson
+import linux
+import sinty.core
+import std.bytes
+import std.collections
+import std.format
+import std.text
+import texts
+
+fn castSignals() u64 {
+    1
+}
+
+fn castInput() u64 {
+    2
+}
+
+fn castSocket() u64 {
+    3
+}
+
+fn castWindow() u64 {
+    4
+}
+
+// Trusts one screen, the one named on standard input.
+struct castTrust implements core.Trusted {
+    screen String
+
+    fn NameOf(&self, id String) Option<String> {
+        if id == self.screen return .Some("")
+        .None
+    }
+}
+
+// Listens on an address whose port may be a FIRST-LAST range: the first
+// free port of the range is taken, so a firewall can open the range ahead.
+fn listenIn(address String) Result<i32, String> {
+    const colon = match lastColon(address) {
+        Some(found): found
+        None: {
+            return .Err("address " + address + ": missing port in address")
+        }
+    }
+    const host = texts.Slice(address, 0, colon)
+    const port = texts.Slice(address, colon + 1, text.ByteLen(address))
+    const dash = match text.Find(port, "-") {
+        Some(found): found
+        None: {
+            return listened(address)
+        }
+    }
+    const first = texts.ParseUnsigned(texts.Slice(port, 0, dash), 10, 64)
+    const last = texts.ParseUnsigned(texts.Slice(port, dash + 1, text.ByteLen(port)), 10, 64)
+    const low = match first {
+        Ok(found): found
+        Err(reason): 0
+    }
+    const high = match last {
+        Ok(found): found
+        Err(reason): 0
+    }
+    if low < 1 || high > 65535 || high < low {
+        return .Err(address + ": not a port range")
+    }
+    var at = low
+    while at <= high {
+        match listened(host + ":" + format.U64(at)) {
+            Ok(descriptor): {
+                return .Ok(descriptor)
+            }
+            Err(reason): {}
+        }
+        at += 1
+    }
+    .Err("no free port in " + address)
+}
+
+fn listened(address String) Result<i32, String> {
+    match linux.ListenInternet(address) {
+        Ok(descriptor): .Ok(descriptor)
+        Err(error): .Err("listen tcp " + address + ": " + linux.Describe(error))
+    }
+}
+
+fn portOf(descriptor i32) u64 {
+    const address = linux.LocalAddress(descriptor) else {
+        return 0
+    }
+    const colon = match lastColon(address) {
+        Some(found): found
+        None: {
+            return 0
+        }
+    }
+    match texts.ParseUnsigned(texts.Slice(address, colon + 1, text.ByteLen(address)), 10, 16) {
+        Ok(found): found
+        Err(reason): 0
+    }
+}
+
+// Shows one window of this desktop on another device.
+struct castServer {
+    me own core.Identity
+    cast own core.WaylandCast
+    listener i32
+    socket i32
+    poller own linux.Poller
+    signals i32
+    given own commands
+    screen String
+    stopping bool
+
+    // Reads the commands that came; a trust names the screen once.
+    fn commanded(&self) void {
+        self.given.Read()
+        while true {
+            const line = match self.given.Next() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            const order = match parseCommand(line, "main.castCommand") {
+                Some(found): found
+                None: {
+                    continue
+                }
+            }
+            if order.Cmd == "stop" {
+                self.stopping = true
+            }
+            if order.Cmd != "trust" || self.screen != "" continue
+            match gojson.DecodeBase64(order.Screen) {
+                Ok(key): {
+                    if lengthOf(key) == 32 {
+                        self.screen = core.IdOf(key)
+                    }
+                }
+                Err(reason): {}
+            }
+        }
+        if self.given.Ended {
+            self.stopping = true
+            // Standard input that ended stays readable; it is read no more.
+            discard self.poller.Forget(0)
+        }
+    }
+
+    // Waits for the descriptor watched as `castSocket`, until a deadline
+    // when one is given; false when the cast was stopped or time ran out.
+    fn waitSocket(&self, until u64) bool {
+        while !self.stopping {
+            var left i64 = -1
+            if until > 0 {
+                left = leftMilliseconds(until)
+            }
+            const ready = self.poller.Wait(left) else {
+                return false
+            }
+            if ready.TimedOut return false
+            if ready.Token == castSocket() return true
+            if ready.Token == castSignals() {
+                // Any signal that woke the watch stops the cast.
+                discard linux.NextSignal(self.signals)
+                self.stopping = true
+            }
+            if ready.Token == castInput() {
+                self.commanded()
+            }
+        }
+        false
+    }
+
+    fn trusted(&self) bool {
+        while self.screen == "" && !self.stopping {
+            const ready = self.poller.Wait(-1) else {
+                return false
+            }
+            if ready.Token == castSignals() {
+                // Any signal that woke the watch stops the cast.
+                discard linux.NextSignal(self.signals)
+                self.stopping = true
+            }
+            if ready.Token == castInput() {
+                self.commanded()
+            }
+        }
+        !self.stopping
+    }
+
+    // Takes connections until the trusted screen opens a session.
+    fn accept(&self) Result<own core.Session, String> {
+        self.poller.Watch(self.listener, castSocket()) else error {
+            return .Err(linux.Describe(error))
+        }
+        while true {
+            if !self.waitSocket(0) return .Err(stopped())
+            const accepted = linux.Accept(self.listener) else error {
+                return .Err("accept: " + linux.Describe(error))
+            }
+            match self.opened(accepted.Descriptor) {
+                Some(session): {
+                    // The listener is closed below; the watch goes with it.
+                    discard self.poller.Forget(self.listener)
+                    linux.CloseDescriptor(self.listener)
+                    self.listener = -1
+                    self.socket = accepted.Descriptor
+                    return .Ok(session)
+                }
+                None: {
+                    if self.stopping return .Err(stopped())
+                    linux.CloseDescriptor(accepted.Descriptor)
+                }
+            }
+        }
+        .Err(stopped())
+    }
+
+    // Opens the channel on a connection, within ten seconds.
+    fn opened(&self, descriptor i32) Option<own core.Session> {
+        // The listener is watched again once the connection is done with.
+        discard self.poller.Forget(self.listener)
+        const result = self.handshake(descriptor)
+        // The connection is closed or kept by the caller.
+        discard self.poller.Forget(descriptor)
+        if self.socket < 0 {
+            // Without the watch no other connection is taken.
+            discard self.poller.Watch(self.listener, castSocket())
+        }
+        result
+    }
+
+    fn handshake(&self, descriptor i32) Option<own core.Session> {
+        self.poller.Watch(descriptor, castSocket()) else {
+            return .None
+        }
+        const until = nowMilliseconds() + 10000
+        var reader = core.NewWireReader()
+        var opening = core.NewCoreOpening(self.me)
+        var trust = castTrust { screen = text.Copy(self.screen) }
+        const hello = match self.message(descriptor, &reader, until) {
+            Some(found): found
+            None: {
+                return .None
+            }
+        }
+        const begun = opening.Open(hello, &trust)
+        sendQueued(descriptor, &opening.Outbox)
+        match begun {
+            Ok: {}
+            Err(error): {
+                return .None
+            }
+        }
+        const proof = match self.message(descriptor, &reader, until) {
+            Some(found): found
+            None: {
+                return .None
+            }
+        }
+        const proven = opening.Proof(proof)
+        sendQueued(descriptor, &opening.Outbox)
+        match proven {
+            Ok(session): .Some(session)
+            Err(error): .None
+        }
+    }
+
+    fn message(
+        &self,
+        descriptor i32,
+        &reader core.WireReader,
+        until u64
+    ) Option<own core.Message> {
+        while true {
+            const parsed = reader.Next() else {
+                return .None
+            }
+            match parsed {
+                Some(found): {
+                    return .Some(found)
+                }
+                None: {}
+            }
+            if !self.waitSocket(until) return .None
+            const chunk = linux.ReadSome(descriptor, 65536) else {
+                return .None
+            }
+            if lengthOf(chunk) == 0 return .None
+            reader.Feed(chunk) else {
+                return .None
+            }
+        }
+        .None
+    }
+}
+
+fn lengthOf(data bytes.Bytes) u64 {
+    const size = data.Len() else {
+        return 0
+    }
+    size
+}
+
+fn sendQueued(descriptor i32, &outbox collections.Queue<own bytes.Bytes>) void {
+    while outbox.Len() > 0 {
+        match outbox.Dequeue() {
+            Some(data): {
+                // A screen that left is noticed on the next read.
+                discard linux.WriteAll(descriptor, data)
+            }
+            None: {}
+        }
+    }
+}
+
+fn serveCast(app String, pid i64, listen String) i32 {
+    if app == "" return ended("no app to cast")
+    const me = core.NewIdentity() else reason {
+        return ended(reason)
+    }
+    const cast = core.OpenCast(core.WaylandSocket(), app, pid) else reason {
+        return ended(reason)
+    }
+    const listener = listenIn(listen) else reason {
+        var closing = cast
+        closing.Close()
+        return ended(reason)
+    }
+    const geometry = cast.Geometry()
+    var writer = gojson.NewWriter()
+    writer.Open()
+    writer.Key("event")
+    writer.Text("ready")
+    writer.Key("height")
+    writer.Int(geometry.H)
+    writer.Key("key")
+    writer.Text(base64(me.Public))
+    writer.Key("port")
+    writer.Uint(portOf(listener))
+    writer.Key("width")
+    writer.Int(geometry.W)
+    writer.Close()
+    if !emit(writer) return 1
+    const made = castServerOf($me, $cast, listener) else reason {
+        return ended(reason)
+    }
+    var server = made
+    const code = server.Run()
+    server.close()
+    code
+}
+
+fn base64(data bytes.Bytes) String {
+    match gojson.EncodeBase64(data) {
+        Ok(found): found
+        Err(reason): ""
+    }
+}
+
+fn castServerOf(
+    $me own core.Identity,
+    $cast own core.WaylandCast,
+    listener i32
+) Result<own castServer, String> {
+    const signals = linux.WatchSignals("15 2") else error {
+        return .Err("signals: " + linux.Describe(error))
+    }
+    const poller = linux.NewPoller() else error {
+        return .Err("poller: " + linux.Describe(error))
+    }
+    poller.Watch(signals, castSignals()) else error {
+        return .Err("signals: " + linux.Describe(error))
+    }
+    const given = newCommands()
+    poller.Watch(0, castInput()) else error {
+        return .Err("input: " + linux.Describe(error))
+    }
+    .Ok(own castServer {
+        me = me
+        cast = cast
+        listener = listener
+        socket = -1
+        poller = poller
+        signals = signals
+        given = given
+        screen = ""
+        stopping = false
+    })
+}
+
+methods castServer {
+    // Waits for the screen to be named, takes its session and streams
+    // the window to it; the exit code once it ends.
+    fn Run(&self) i32 {
+        if !self.trusted() return ended("")
+        const session = self.accept() else reason {
+            return ended(reason)
+        }
+        if !emitEvent("showing") return 1
+        self.stream($session)
+    }
+
+    fn stream(&self, $session own core.Session) i32 {
+        const made = core.NewStreamSender(0, 2, .None) else reason {
+            return ended(reason)
+        }
+        var link = own castLink {
+            session = session
+            socket = self.socket
+            failed = false
+        }
+        var sender = made
+        var reader = core.NewWireReader()
+        self.poller.Watch(self.socket, castSocket()) else error {
+            return ended(linux.Describe(error))
+        }
+        self.poller.Watch(self.cast.Descriptor(), castWindow()) else error {
+            return ended(linux.Describe(error))
+        }
+        var capturing = false
+        while true {
+            if self.stopping {
+                link.Send(core.StreamNotice(), bytes.FromText("stopped"))
+                return ended("")
+            }
+            if link.failed return ended("EOF")
+            if !capturing && sender.Ready() {
+                sender.Take()
+                match self.cast.StartCapture(true, sender.OnDamage()) {
+                    Ok: {
+                        capturing = true
+                    }
+                    Err(reason): {
+                        return castFailed(reason)
+                    }
+                }
+            }
+            const ready = self.poller.Wait(self.left()) else error {
+                return ended(linux.Describe(error))
+            }
+            self.cast.Expire(nowMilliseconds())
+            if ready.TimedOut {
+                match self.frameOut(&sender, &link, &capturing) {
+                    Ok: {}
+                    Err(reason): {
+                        return castFailed(reason)
+                    }
+                }
+                continue
+            }
+            if ready.Token == castSignals() {
+                // Any signal that woke the watch stops the cast.
+                discard linux.NextSignal(self.signals)
+                self.stopping = true
+            }
+            if ready.Token == castInput() {
+                self.commanded()
+            }
+            if ready.Token == castSocket() {
+                match self.received(&reader, &sender, &link) {
+                    Ok: {}
+                    Err(reason): {
+                        return ended(reason)
+                    }
+                }
+            }
+            if ready.Token == castWindow() {
+                match self.cast.Dispatch() {
+                    Ok: {}
+                    Err(reason): {
+                        return castFailed(reason)
+                    }
+                }
+                match self.frameOut(&sender, &link, &capturing) {
+                    Ok: {}
+                    Err(reason): {
+                        return castFailed(reason)
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    fn left(self) i64 {
+        const at = match self.cast.CaptureDeadline() {
+            Some(found): found
+            None: {
+                return -1
+            }
+        }
+        leftMilliseconds(at)
+    }
+
+    // Sends the frame a capture gave.
+    fn frameOut(
+        &self,
+        &sender core.StreamSender,
+        &link castLink,
+        &capturing bool
+    ) Result<void, String> {
+        const taken = match self.cast.TakeCaptured() {
+            Some(found): found
+            None: {
+                return .Ok
+            }
+        }
+        var done = taken
+        capturing = false
+        if done.Failure != "" return .Err(text.Copy(done.Failure))
+        const frame = match done.TakeFrame() {
+            Some(found): found
+            None: {
+                sender.Refund()
+                return .Ok
+            }
+        }
+        const made = sender.Frame(core.StreamFrame {
+            Width = frame.Width
+            Height = frame.Height
+            Stride = frame.Stride
+            Pixels = core.CopiedBytes(frame.Pixels)
+        }) else reason {
+            return .Err(reason)
+        }
+        match made {
+            Some(out): link.Send(out.Kind, out.Data)
+            None: {}
+        }
+        .Ok
+    }
+
+    // Reads what the screen sent and plays its input on the window.
+    fn received(
+        &self,
+        &reader core.WireReader,
+        &sender core.StreamSender,
+        &link castLink
+    ) Result<void, String> {
+        const chunk = linux.ReadSome(self.socket, 65536) else error {
+            return .Err("read: " + linux.Describe(error))
+        }
+        if lengthOf(chunk) == 0 return .Err("EOF")
+        reader.Feed(chunk) else error {
+            return .Err(core.DescribeWire(error))
+        }
+        while true {
+            const next = reader.Next() else error {
+                return .Err(core.DescribeWire(error))
+            }
+            const message = match next {
+                Some(found): found
+                None: {
+                    return .Ok
+                }
+            }
+            const plain = link.session.Open(message) else error {
+                return .Err(core.DescribeSession(error))
+            }
+            const taken = sender.Received(plain.Kind, plain.Payload) else reason {
+                return .Err(reason)
+            }
+            var input = taken
+            if input.Carried continue
+            const events = replace input.Events with collections.NewQueue<core.InputEvent>()
+            if events.Len() > 0 {
+                core.ApplyInput(&self.cast, $events)
+            }
+        }
+        .Ok
+    }
+
+    fn close(&self) void {
+        if self.listener >= 0 {
+            linux.CloseDescriptor(self.listener)
+        }
+        if self.socket >= 0 {
+            linux.CloseDescriptor(self.socket)
+        }
+        self.cast.Close()
+    }
+}
+
+fn castFailed(reason String) i32 {
+    if reason == core.WaylandWindowGone() return closedCast()
+    ended(reason)
+}
+
+// Seals messages for the screen and sends them.
+struct castLink {
+    session own core.Session
+    socket i32
+    failed bool
+
+    fn Send(&self, kind u64, data bytes.Bytes) void {
+        if self.failed return
+        const sealed = self.session.Seal(kind, data) else {
+            self.failed = true
+            return
+        }
+        match linux.WriteAll(self.socket, sealed) {
+            Ok: {}
+            Err(error): {
+                self.failed = true
+            }
+        }
+    }
+}
+
+// A surface that shows nothing, for the opening of a session before the
+// window is there.
+struct blank implements surface {
+    fn Clear(&self) void {}
+
+    fn Text(&self, line String, cx i64, cy i64, scale i64, color u32) void {}
+
+    fn Draw(&self, pixels bytes.Bytes, width u64, height u64) void {}
+
+    fn Watch(&self, poller linux.Poller) bool {
+        true
+    }
+
+    fn Woke(&self, poller linux.Poller, token u64) own collections.Queue<core.InputEvent> {
+        collections.NewQueue<core.InputEvent>()
+    }
+
+    fn Gone(self) bool {
+        false
+    }
+
+    fn Shown(&self, width u64, height u64) void {}
+
+    fn ShowCode(&self, &terminal core.Terminal, code String) void {
+        terminal.ShowCode(&self, code)
+    }
+
+    fn PairingFailed(&self, &terminal core.Terminal) void {
+        terminal.PairingFailed(&self)
+    }
+
+    fn Paired(&self, &terminal core.Terminal, &paired core.Peer) Result<void, String> {
+        terminal.Paired(&self, paired)
+    }
+
+    fn Removed(&self, &terminal core.Terminal, &paired core.Peer) void {
+        terminal.Removed(&self, paired)
+    }
+
+    fn Received(
+        &self,
+        &viewer core.ScreenView,
+        &terminal core.Terminal,
+        kind u64,
+        data bytes.Bytes
+    ) Result<core.ViewStep, String> {
+        viewer.Received(&self, terminal, kind, data)
+    }
+}
+
+// Shows in a window a window cast from another device.
+fn showCast(
+    address String,
+    key String,
+    title String,
+    app String,
+    size String,
+    layout String
+) i32 {
+    const public = match gojson.DecodeBase64(key) {
+        Ok(found): found
+        Err(reason): bytes.FromText("")
+    }
+    if lengthOf(public) != 32 || address == "" {
+        return ended("the casting device is not named")
+    }
+    var width i64 = 960
+    var height i64 = 600
+    match parseSize(size) {
+        Some(found): {
+            width = found.Width
+            height = found.Height
+        }
+        None: {}
+    }
+    const me = core.NewIdentity() else reason {
+        return ended(reason)
+    }
+    var writer = gojson.NewWriter()
+    writer.Open()
+    writer.Key("event")
+    writer.Text("identity")
+    writer.Key("key")
+    writer.Text(base64(me.Public))
+    writer.Close()
+    if !emit(writer) return 1
+    const peer = core.Peer { ID = core.IdOf(public) Name = text.Copy(title) Public = public }
+    var term = core.NewTerminal("", layout, "")
+    term.Pin(peer)
+    term.W = width
+    term.H = height
+    const made = newScreen($term, me, address, texts.NewList()) else reason {
+        return ended(reason)
+    }
+    var running = made
+    const opened = running.reach(peer) else reason {
+        return ended(reason)
+    }
+    var reader = opened
+    const window = core.OpenWindow(core.WaylandSocket(), title, app, width, height) else reason {
+        running.disconnect()
+        return ended(reason)
+    }
+    var shown = own window { shown = window failed = false }
+    const code = running.cast(&shown, &reader)
+    running.disconnect()
+    shown.shown.Close()
+    code
+}
+
+methods screen {
+    // Opens a session with a casting device, trying again for twenty
+    // seconds.
+    fn reach(&self, peer core.Peer) Result<own core.WireReader, String> {
+        var nothing = own blank {}
+        const until = nowMilliseconds() + 20000
+        while true {
+            const tried = self.attempt(&nothing, peer)
+            match tried {
+                Ok(reader): {
+                    return .Ok(reader)
+                }
+                Err(reason): {
+                    if reason == stopped() return .Err(reason)
+                    if nowMilliseconds() > until return .Err(reason)
+                }
+            }
+            self.pause(&nothing, 300)
+            if self.stopping return .Err(stopped())
+        }
+        .Err(stopped())
+    }
+
+    fn attempt(&self, &shown surface, peer core.Peer) Result<own core.WireReader, String> {
+        var reader = core.NewWireReader()
+        self.deadline = nowMilliseconds() + 5000
+        const descriptor = self.dial(&shown, self.fixed) else reason {
+            self.deadline = 0
+            return .Err(reason)
+        }
+        self.socket = descriptor
+        self.deadline = nowMilliseconds() + 10000
+        const result = self.handshake(&shown, peer, &reader)
+        self.deadline = 0
+        match result {
+            Ok: .Ok(reader)
+            Err(reason): {
+                self.disconnect()
+                .Err(reason)
+            }
+        }
+    }
+
+    // Shows the cast in the window until it ends; the exit code.
+    fn cast(&self, &shown window, &reader core.WireReader) i32 {
+        if !shown.Watch(self.poller) return ended("window: cannot watch it")
+        const result = self.show(&shown, &reader)
+        match result {
+            Ok: {}
+            Err(reason): {
+                if shown.Gone() return closedCast()
+                return ended(reason)
+            }
+        }
+        if shown.Gone() return closedCast()
+        ended("")
+    }
+}

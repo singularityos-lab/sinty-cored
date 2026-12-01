@@ -5,8 +5,9 @@
 ```bash
 git clone https://github.com/singularityos-lab/sinty-cored
 cd sinty-cored
-go build ./...
-go test ./...
+make build
+make test
+make check
 ```
 
 ## Guidelines

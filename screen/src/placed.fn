@@ -1,0 +1,239 @@
+package sinty.screen
+
+import linux
+import sinty.core
+import std.bytes
+import std.collections
+import std.env
+import std.text
+
+fn resistDistance() u32 {
+    260
+}
+
+fn resistAgain() u64 {
+    600000
+}
+
+fn buttonLeft() u32 {
+    272
+}
+
+fn backWait() u64 {
+    1000
+}
+
+fn retryWait() u64 {
+    3000
+}
+
+fn rearmEvery() u64 {
+    30000
+}
+
+fn nowMicroseconds() i64 {
+    const now = i64.From(linux.MonotonicMicroseconds()) else {
+        return 0
+    }
+    now
+}
+
+// Where a connection to a placed Core stands.
+enum phase {
+    // Waiting to try again.
+    Waiting
+    // Asking the network where the Core is.
+    Locating
+    // Connecting to it.
+    Dialing
+    // Opening the session.
+    Opening
+    // Waiting for the size of its desktop.
+    Sizing
+    // Taking input.
+    Live
+}
+
+// A Core placed beside an output of this desktop: the connection to it
+// and the pointer handed over at its edge.
+struct placed {
+    id String
+    core String
+    output String
+    side core.EdgeSide
+    start i64
+    end i64
+    gen u64
+    me own core.Identity
+    term own core.Terminal
+    stage phase
+    until u64
+    want String
+    public own bytes.Bytes
+    probe i32
+    socket i32
+    address String
+    reader own core.WireReader
+    opening Option<own core.ScreenOpening>
+    session Option<own core.Session>
+    w i64
+    h i64
+    edge u32
+    ptr core.SharePointer
+    armed bool
+    lastCross u64
+    pressing bool
+    reportedProgress f64
+    sentClip i64
+    link own core.PasteLink
+    linked bool
+    holdsOffer bool
+    released bool
+    backPending bool
+    backEdge u32
+    backPos f64
+    backAt u64
+
+    fn token(self) u64 {
+        1000 + self.gen
+    }
+
+    fn live(self) bool {
+        match self.stage {
+            Live: true
+            _: false
+        }
+    }
+
+    // Seals a message for the Core and sends it.
+    fn send(&self, kind u64, data bytes.Bytes) Result<void, String> {
+        const taken = replace self.session with .None
+        var session = match taken {
+            Some(found): found
+            None: {
+                return .Ok
+            }
+        }
+        const sealed = session.Seal(kind, data)
+        self.session = .Some(session)
+        const framed = sealed else reason {
+            return .Err(reason)
+        }
+        linux.WriteAll(self.socket, framed) else error {
+            return .Err("write: " + linux.Describe(error))
+        }
+        .Ok
+    }
+
+    // Sends the messages the pasteboard link left.
+    fn flushLink(&self) void {
+        if !self.linked return
+        while true {
+            const out = match self.link.NextMessage() {
+                Some(found): found
+                None: {
+                    return
+                }
+            }
+            match self.send(out.Kind, out.Data) {
+                Ok: {}
+                Err(reason): {
+                    note(self.id + ": " + reason)
+                    return
+                }
+            }
+        }
+    }
+
+    // Lets the connection go, whatever stage it reached.
+    fn release(&self, poller linux.Poller) void {
+        if self.probe >= 0 {
+            // The descriptor is closed below; the watch goes with it.
+            discard poller.Forget(self.probe)
+            linux.CloseDescriptor(self.probe)
+            self.probe = -1
+        }
+        if self.socket >= 0 {
+            // As above.
+            discard poller.Forget(self.socket)
+            linux.CloseDescriptor(self.socket)
+            self.socket = -1
+        }
+        const opening = replace self.opening with .None
+        discard opening
+        const session = replace self.session with .None
+        discard session
+        if self.linked {
+            self.link.Close()
+            self.linked = false
+        }
+        self.reader = core.NewWireReader()
+        self.stage = .Waiting
+    }
+}
+
+fn sideOf(name String) Option<core.EdgeSide> {
+    if name == "left" return .Some(.Left)
+    if name == "right" return .Some(.Right)
+    if name == "top" return .Some(.Top)
+    if name == "bottom" return .Some(.Bottom)
+    .None
+}
+
+fn sideNumber(side core.EdgeSide) u32 {
+    match side {
+        Left: 0
+        Right: 1
+        Top: 2
+        Bottom: 3
+    }
+}
+
+fn facing(side core.EdgeSide) u32 {
+    match side {
+        Left: 1
+        Right: 0
+        Top: 3
+        Bottom: 2
+    }
+}
+
+fn leftReason(code u32) String {
+    if code == core.LeftReleased() return "released"
+    if code == core.LeftEscaped() return "escaped"
+    if code == core.LeftCancelled() return "cancelled"
+    ""
+}
+
+fn variable(name String) String {
+    const found = env.Get(name) else {
+        return ""
+    }
+    match found {
+        Some(value): text.Copy(value)
+        None: ""
+    }
+}
+
+// Returns where files dropped from a Core land: the user cache
+// directory, `XDG_CACHE_HOME` or `~/.cache`.
+fn receivedDir() String {
+    const cache = variable("XDG_CACHE_HOME")
+    if cache != "" && text.StartsWith(cache, "/") {
+        return core.PathIn(core.PathIn(cache, "sinty-nearby"), "received")
+    }
+    const home = variable("HOME")
+    if cache == "" && home != "" {
+        const dir = core.PathIn(home, ".cache")
+        return core.PathIn(core.PathIn(dir, "sinty-nearby"), "received")
+    }
+    var temporary = variable("TMPDIR")
+    if temporary == "" {
+        temporary = "/tmp"
+    }
+    core.PathIn(temporary, "sinty-nearby")
+}
+
+fn emptyEvents() own collections.Queue<core.InputEvent> {
+    collections.NewQueue<core.InputEvent>()
+}

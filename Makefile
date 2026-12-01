@@ -1,28 +1,31 @@
 PREFIX ?= /usr
 CC ?= cc
+FOUNDATION ?= foundation
+FOUNDATIONC ?= foundationc
+SCRATCH ?= $(CURDIR)/.test
 
-.PHONY: all build static test vet install clean
+.PHONY: all build test check install clean
 
 all: build
 
 build: sinty-v4l2-proxy
-	go build -o sinty-cored ./cmd/sinty-cored
-	go build -o sinty-screen ./cmd/sinty-screen
+	$(FOUNDATION) build . -o sinty-cored
+	cd screen && $(FOUNDATION) build . -o ../sinty-screen
 
 sinty-v4l2-proxy: proxy/sinty-v4l2-proxy.c
 	$(CC) $(CFLAGS) -O2 -Wall -o $@ $< $(LDFLAGS) -ldl
 
-static: sinty-v4l2-proxy
-	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o sinty-cored ./cmd/sinty-cored
-	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o sinty-screen ./cmd/sinty-screen
-
 test:
-	go test ./...
+	rm -rf $(SCRATCH) && mkdir -p $(SCRATCH)
+	cd core && TMPDIR=$(SCRATCH) $(FOUNDATION) test .
+	rm -rf $(SCRATCH)
 
-vet:
-	go vet ./...
+check:
+	$(FOUNDATIONC) format --check . && $(FOUNDATIONC) lint .
+	cd core && $(FOUNDATIONC) format --check . && $(FOUNDATIONC) lint .
+	cd screen && $(FOUNDATIONC) format --check . && $(FOUNDATIONC) lint .
 
-install: static
+install: build
 	install -Dm755 sinty-cored $(DESTDIR)$(PREFIX)/libexec/sinty-cored
 	install -Dm755 sinty-screen $(DESTDIR)$(PREFIX)/bin/sinty-screen
 	install -Dm755 sinty-v4l2-proxy $(DESTDIR)$(PREFIX)/libexec/sinty-v4l2-proxy
@@ -32,4 +35,4 @@ install: static
 	install -Dm644 packaging/sinty-core.firewall.json $(DESTDIR)$(PREFIX)/share/sinty-firewalld/services/sinty-core.json
 
 clean:
-	rm -f sinty-cored sinty-screen sinty-v4l2-proxy
+	rm -rf sinty-cored sinty-screen sinty-v4l2-proxy $(SCRATCH)

@@ -1,0 +1,559 @@
+package sinty.screen
+
+import gojson
+import linux
+import reals
+import sinty.core
+import std.bytes
+import std.format
+import std.text
+
+fn earlier(soonest u64, at u64) u64 {
+    if at == 0 return soonest
+    if soonest == 0 || at < soonest return at
+    soonest
+}
+
+fn millisecondsOf(microseconds i64) u64 {
+    const positive = u64.From(microseconds) else {
+        return 0
+    }
+    positive / 1000 + 1
+}
+
+methods edges {
+    // Serves the commands and the edges until told to quit; the exit
+    // code.
+    fn Run(&self) i32 {
+        self.emitOutputs()
+        while !self.done {
+            const ready = match self.poller.Wait(self.left()) {
+                Ok(found): found
+                Err(error): {
+                    note("wait: " + linux.Describe(error))
+                    break
+                }
+            }
+            if !ready.TimedOut {
+                self.woke(ready.Token)
+            }
+            self.expire()
+        }
+        self.shutdown()
+        if self.failed return 1
+        0
+    }
+
+    fn woke(&self, token u64) void {
+        if token == edgeSignals() {
+            // Any signal that woke the watch ends the program.
+            discard linux.NextSignal(self.signals)
+            self.done = true
+            return
+        }
+        if token == edgeInput() {
+            self.commanded()
+            return
+        }
+        if token == edgeShare() {
+            self.dispatchShare()
+            return
+        }
+        if token == edgeClipboard() {
+            self.dispatchClipboard()
+            return
+        }
+        var device = match self.takeToken(token) {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        self.progress(&device)
+        self.put($device)
+    }
+
+    fn deadline(&self) u64 {
+        var soonest = self.rearmAt
+        match self.share.Deadline() {
+            Some(at): {
+                soonest = earlier(soonest, at)
+            }
+            None: {}
+        }
+        var board = replace self.clipboard with .None
+        match board {
+            Some(found): {
+                var handle = found
+                match handle.ReadDeadline() {
+                    Some(at): {
+                        soonest = earlier(soonest, at)
+                    }
+                    None: {}
+                }
+                self.clipboard = .Some(handle)
+            }
+            None: {}
+        }
+        var count = self.devices.Len()
+        while count > 0 {
+            count -= 1
+            var device = match self.devices.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            soonest = earlier(soonest, device.until)
+            if device.backPending {
+                soonest = earlier(soonest, device.backAt)
+            }
+            if device.linked {
+                match device.link.Deadline() {
+                    Some(at): {
+                        soonest = earlier(soonest, millisecondsOf(at))
+                    }
+                    None: {}
+                }
+            }
+            self.devices.Enqueue($device)
+        }
+        soonest
+    }
+
+    fn left(&self) i64 {
+        const soonest = self.deadline()
+        if soonest == 0 return -1
+        leftMilliseconds(soonest)
+    }
+
+    // Acts on every deadline that passed.
+    fn expire(&self) void {
+        const now = nowMilliseconds()
+        self.share.Expire(now)
+        var board = replace self.clipboard with .None
+        match board {
+            Some(found): {
+                var handle = found
+                handle.Expire(now)
+                self.clipboard = .Some(handle)
+            }
+            None: {}
+        }
+        if now >= self.rearmAt {
+            self.rearmAt = now + rearmEvery()
+            self.rearm(now)
+        }
+        var count = self.devices.Len()
+        while count > 0 {
+            count -= 1
+            var device = match self.devices.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            self.expireDevice(&device, now)
+            self.devices.Enqueue($device)
+        }
+    }
+
+    fn expireDevice(&self, &device placed, now u64) void {
+        if device.backPending && now >= device.backAt {
+            var none = core.NoClipItems()
+            self.comeBack(&device, &none, 0)
+        }
+        if device.linked {
+            const event = device.link.Expire(nowMicroseconds())
+            self.pasted(&device, $event)
+            device.flushLink()
+        }
+        if device.until == 0 || now < device.until return
+        device.until = 0
+        match device.stage {
+            Waiting: self.attempt(&device)
+            Locating: self.failed(&device, "no Sinty Core found on this network")
+            Dialing: {
+                const address = text.Copy(device.address)
+                self.failed(&device, "dial tcp " + address + ": i/o timeout")
+            }
+            _: {}
+        }
+    }
+
+    fn rearm(&self, now u64) void {
+        var count = self.devices.Len()
+        while count > 0 {
+            count -= 1
+            var device = match self.devices.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            const idle = device.lastCross == 0 || now - device.lastCross > resistAgain()
+            if device.edge != 0 && !device.armed && self.active != device.id && idle {
+                self.share.SetResistance(device.edge, resistDistance())
+                device.armed = true
+            }
+            self.devices.Enqueue($device)
+        }
+    }
+
+    // Ends every placement and the probe.
+    fn shutdown(&self) void {
+        while self.devices.Len() > 0 {
+            var device = match self.devices.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            self.dropDrag(&device)
+            self.unbind(&device)
+            device.release(self.poller)
+        }
+        if self.probe != 0 {
+            self.share.Drop(self.probe)
+            self.probe = 0
+        }
+        var board = replace self.clipboard with .None
+        match board {
+            Some(found): {
+                var handle = found
+                handle.Close()
+            }
+            None: {}
+        }
+        if self.dragging {
+            self.share.CancelDrag()
+            self.share.CloseDrag()
+        }
+        self.share.Close()
+    }
+
+    // Starts a connection: finds the paired Core, then dials it.
+    fn attempt(&self, &device placed) void {
+        const paired = match device.term.Core() {
+            Ok(found): found
+            Err(reason): {
+                self.failed(&device, reason)
+                return
+            }
+        }
+        device.want = text.Copy(paired.ID)
+        device.public = core.CopiedBytes(paired.Public)
+        const fixed = text.Copy(device.core)
+        if fixed != "" {
+            self.dial(&device, fixed)
+            return
+        }
+        const probe = match linux.BindInternet("0.0.0.0:0") {
+            Ok(found): found
+            Err(error): {
+                self.failed(&device, "no Sinty Core found on this network")
+                return
+            }
+        }
+        // A socket that refuses broadcasts only finds no Core.
+        discard linux.AllowBroadcast(probe)
+        // As above, for a network that refuses the probe.
+        discard linux.SendTo(
+            probe,
+            "255.255.255.255:" + format.U64(core.DiscoveryPort()),
+            bytes.FromText(core.DiscoveryProbe())
+        )
+        // Without the watch the probe ends with no Core found.
+        discard self.poller.Watch(probe, device.token())
+        device.probe = probe
+        device.stage = .Locating
+        device.until = nowMilliseconds() + 2000
+    }
+
+    fn dial(&self, &device placed, address String) void {
+        device.address = text.Copy(address)
+        const descriptor = match linux.ConnectInternet(address) {
+            Ok(found): found
+            Err(error): {
+                self.failed(&device, "dial tcp " + address + ": " + linux.Describe(error))
+                return
+            }
+        }
+        device.socket = descriptor
+        // Without the watch the dial ends in time.
+        discard self.poller.WatchWritable(descriptor, device.token(), true)
+        device.stage = .Dialing
+        device.until = nowMilliseconds() + 5000
+    }
+
+    // Moves a connection on when its descriptor woke.
+    fn progress(&self, &device placed) void {
+        match device.stage {
+            Locating: self.located(&device)
+            Dialing: self.dialed(&device)
+            Opening: self.readCore(&device)
+            Sizing: self.readCore(&device)
+            Live: self.readCore(&device)
+            Waiting: {}
+        }
+    }
+
+    fn located(&self, &device placed) void {
+        const received = match linux.ReceiveFrom(device.probe, 512) {
+            Ok(found): found
+            Err(error): {
+                return
+            }
+        }
+        const found = match core.ParseDiscovery(received.Data) {
+            Some(value): value
+            None: {
+                return
+            }
+        }
+        if found.ID != device.want return
+        // The probe is closed below; the watch goes with it.
+        discard self.poller.Forget(device.probe)
+        linux.CloseDescriptor(device.probe)
+        device.probe = -1
+        self.dial(&device, hostOf(received.From) + ":" + format.U64(found.Port))
+    }
+
+    fn dialed(&self, &device placed) void {
+        match linux.ConnectOutcome(device.socket) {
+            Ok: {}
+            Err(error): {
+                const address = text.Copy(device.address)
+                self.failed(&device, "dial tcp " + address + ": connect: " + linux.Describe(error))
+                return
+            }
+        }
+        // A socket left not waiting only makes writes fail sooner.
+        discard linux.DoWait(device.socket)
+        // The watch is set again for reading at once.
+        discard self.poller.Forget(device.socket)
+        // Without the watch the Core is never heard.
+        discard self.poller.Watch(device.socket, device.token())
+        device.until = 0
+        const made = core.NewScreenOpening(
+            device.me,
+            device.public,
+            self.layout,
+            device.term.Features(),
+            false
+        )
+        var opening = match made {
+            Ok(found): found
+            Err(reason): {
+                self.failed(&device, reason)
+                return
+            }
+        }
+        sendQueued(device.socket, &opening.Outbox)
+        device.opening = .Some(opening)
+        device.stage = .Opening
+    }
+
+    fn readCore(&self, &device placed) void {
+        const chunk = match linux.ReadSome(device.socket, 65536) {
+            Ok(found): found
+            Err(error): {
+                self.failed(&device, "read: " + linux.Describe(error))
+                return
+            }
+        }
+        if lengthOf(chunk) == 0 {
+            self.failed(&device, "EOF")
+            return
+        }
+        match device.reader.Feed(chunk) {
+            Ok: {}
+            Err(error): {
+                self.failed(&device, core.DescribeWire(error))
+                return
+            }
+        }
+        while true {
+            const next = match device.reader.Next() {
+                Ok(found): found
+                Err(error): {
+                    self.failed(&device, core.DescribeWire(error))
+                    return
+                }
+            }
+            const message = match next {
+                Some(found): found
+                None: {
+                    return
+                }
+            }
+            if !self.message(&device, message) return
+        }
+    }
+
+    // Takes one message of the Core; false once the connection ended.
+    fn message(&self, &device placed, message core.Message) bool {
+        match device.stage {
+            Opening: self.answered(&device, message)
+            Sizing: self.sized(&device, message)
+            Live: self.served(&device, message)
+            _: false
+        }
+    }
+
+    fn answered(&self, &device placed, message core.Message) bool {
+        const taken = replace device.opening with .None
+        var opening = match taken {
+            Some(found): found
+            None: {
+                self.failed(&device, "EOF")
+                return false
+            }
+        }
+        const opened = opening.Answer(message)
+        sendQueued(device.socket, &opening.Outbox)
+        match opened {
+            Ok(session): {
+                device.session = .Some(session)
+                device.stage = .Sizing
+                true
+            }
+            Err(error): {
+                self.failed(&device, core.DescribeSession(error))
+                false
+            }
+        }
+    }
+
+    fn opened(&self, &device placed, message core.Message) Result<own core.Message, String> {
+        const taken = replace device.session with .None
+        var session = match taken {
+            Some(found): found
+            None: {
+                return .Err("EOF")
+            }
+        }
+        const result = session.Open(message)
+        device.session = .Some(session)
+        match result {
+            Ok(found): .Ok(found)
+            Err(error): .Err(core.DescribeSession(error))
+        }
+    }
+
+    fn sized(&self, &device placed, message core.Message) bool {
+        const plain = match self.opened(&device, message) {
+            Ok(found): found
+            Err(reason): {
+                self.failed(&device, reason)
+                return false
+            }
+        }
+        const event = match core.SizeEvent(plain.Kind, plain.Payload) {
+            Ok(found): found
+            Err(reason): {
+                self.failed(&device, reason)
+                return false
+            }
+        }
+        if event.Ended {
+            self.failed(&device, "EOF")
+            return false
+        }
+        if !event.Sized return true
+        self.connected(&device, event.Width, event.Height)
+        true
+    }
+
+    fn served(&self, &device placed, message core.Message) bool {
+        const plain = match self.opened(&device, message) {
+            Ok(found): found
+            Err(reason): {
+                self.failed(&device, reason)
+                return false
+            }
+        }
+        const event = core.WaitEvent(plain.Kind, plain.Payload)
+        if event.Ended {
+            self.failed(&device, "EOF")
+            return false
+        }
+        if event.Sized {
+            self.resized(&device, event.Width, event.Height)
+            return true
+        }
+        if event.Carried && device.linked {
+            const told = device.link.Receive(plain.Kind, plain.Payload, nowMicroseconds())
+            self.pasted(&device, $told)
+            device.flushLink()
+        }
+        true
+    }
+
+    fn connected(&self, &device placed, width u64, height u64) void {
+        device.w = match i64.From(width) {
+            Ok(found): found
+            Err(error): 0
+        }
+        device.h = match i64.From(height) {
+            Ok(found): found
+            Err(error): 0
+        }
+        device.stage = .Live
+        if self.sharesClipboard() {
+            device.link = core.NewPasteLink(receivedDir(), core.NoCarryOwner())
+            device.linked = true
+        }
+        device.sentClip = -1
+        device.ptr = core.NewSharePointer(device.side, reals.Of(device.end - device.start))
+        device.edge = self.share.Edge(device.output, device.side, device.start, device.end)
+        self.share.SetResistance(device.edge, resistDistance())
+        device.armed = true
+        var writer = gojson.NewWriter()
+        writer.Open()
+        writer.Key("event")
+        writer.Text("connected")
+        writer.Key("height")
+        writer.Int(device.h)
+        writer.Key("id")
+        writer.Text(device.id)
+        writer.Key("width")
+        writer.Int(device.w)
+        writer.Close()
+        self.emitted(writer)
+    }
+
+    fn sharesClipboard(&self) bool {
+        const taken = replace self.clipboard with .None
+        match taken {
+            Some(found): {
+                self.clipboard = .Some(found)
+                true
+            }
+            None: false
+        }
+    }
+
+    fn resized(&self, &device placed, width u64, height u64) void {
+        device.w = match i64.From(width) {
+            Ok(found): found
+            Err(error): device.w
+        }
+        device.h = match i64.From(height) {
+            Ok(found): found
+            Err(error): device.h
+        }
+        if device.ptr.Active() {
+            device.ptr.Resize(reals.Of(device.w), reals.Of(device.h))
+        }
+    }
+
+    // Ends a connection that failed, tells it and tries again later.
+    fn failed(&self, &device placed, reason String) void {
+        self.dropDrag(&device)
+        self.unbind(&device)
+        device.release(self.poller)
+        device.until = nowMilliseconds() + retryWait()
+        self.emitIdError("disconnected", device.id, reason)
+    }
+}

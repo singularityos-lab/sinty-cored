@@ -1,0 +1,41 @@
+package sinty.screen
+
+import linux
+import std.text
+import texts
+
+fn nowMilliseconds() u64 {
+    linux.MonotonicMicroseconds() / 1000
+}
+
+fn leftMilliseconds(until u64) i64 {
+    const now = nowMilliseconds()
+    if now >= until return 0
+    const left = i64.From(until - now) else {
+        return 1000
+    }
+    left
+}
+
+// A Core that answered, with the address its screens dial.
+struct reachable {
+    ID String
+    Address String
+}
+
+// Finds the last colon, the one before the port.
+fn lastColon(value String) Option<u64> {
+    var at = text.ByteLen(value)
+    while at > 0 {
+        if texts.ByteAt(value, at - 1) == 58 return .Some(at - 1)
+        at -= 1
+    }
+    .None
+}
+
+fn hostOf(from String) String {
+    match lastColon(from) {
+        Some(found): texts.Slice(from, 0, found)
+        None: text.Copy(from)
+    }
+}

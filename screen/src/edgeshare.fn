@@ -1,0 +1,457 @@
+package sinty.screen
+
+import gojson
+import reals
+import sinty.core
+import std.bytes
+import std.collections
+import std.text
+
+methods edges {
+    // Reads what the compositor sent about the edges and drags.
+    fn dispatchShare(&self) void {
+        match self.share.Dispatch() {
+            Ok: {}
+            Err(reason): {
+                var writer = gojson.NewWriter()
+                writer.Open()
+                writer.Key("error")
+                writer.Text(reason)
+                writer.Key("event")
+                writer.Text("unavailable")
+                writer.Close()
+                // The exit code tells the failure when nobody reads it.
+                discard emit(writer)
+                self.failed = true
+                self.done = true
+                return
+            }
+        }
+        var events = self.share.TakeEvents()
+        while events.Len() > 0 && !self.done {
+            match events.Dequeue() {
+                Some(event): self.handle(event)
+                None: {}
+            }
+        }
+        self.dragsDone()
+    }
+
+    fn handle(&self, event core.EdgeEvent) void {
+        match event.Kind {
+            ProbePushed: {
+                if event.Edge == self.probe {
+                    self.pushed(event)
+                }
+                return
+            }
+            _: {}
+        }
+        var device = match self.takeEdge(event.Edge) {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        self.edgeEvent(&device, event)
+        self.put($device)
+    }
+
+    fn pushed(&self, event core.EdgeEvent) void {
+        var writer = gojson.NewWriter()
+        writer.Open()
+        writer.Key("event")
+        writer.Text("pushed")
+        writer.Key("length")
+        writer.Raw(reals.Shortest(event.Y))
+        writer.Key("output")
+        writer.Text(event.Output)
+        writer.Key("position")
+        writer.Raw(reals.Shortest(event.X))
+        writer.Key("side")
+        writer.Text(core.SideName(event.Code))
+        writer.Close()
+        self.emitted(writer)
+    }
+
+    fn edgeEvent(&self, &device placed, event core.EdgeEvent) void {
+        match event.Kind {
+            Pressing: {
+                device.pressing = event.Progress > 0.0
+                self.approach(&device, event.Y, event.Progress)
+            }
+            Entered: self.entered(&device, event)
+            Motion: self.moved(&device, event)
+            Button: {
+                if event.Code == buttonLeft() && !event.Pressed {
+                    device.released = true
+                }
+                const sent = device.ptr.Button(event.Code, event.Pressed)
+                self.send(&device, $sent)
+            }
+            Key: {
+                const sent = device.ptr.Key(event.Code, event.Pressed)
+                self.send(&device, $sent)
+            }
+            Axis: {
+                const sent = device.ptr.Axis(event.Code, event.X, event.Discrete)
+                self.send(&device, $sent)
+            }
+            WindowEntered: self.windowEntered(&device, event)
+            WindowLeft: self.emitWindow(&device, "left")
+            WindowDropped: self.emitWindow(&device, "dropped")
+            Left: self.leftEdge(&device, event)
+            ProbePushed: {}
+        }
+    }
+
+    fn entered(&self, &device placed, event core.EdgeEvent) void {
+        if !device.live() || device.w <= 0 || device.h <= 0 {
+            self.share.Release(event.Edge, event.X)
+            return
+        }
+        if device.armed || device.pressing {
+            self.approach(&device, event.Y, 1.0)
+        }
+        device.armed = false
+        device.pressing = false
+        device.lastCross = nowMilliseconds()
+        device.ptr.W = reals.Of(device.w)
+        device.ptr.H = reals.Of(device.h)
+        self.active = text.Copy(device.id)
+        const sent = device.ptr.Enter(event.Y)
+        self.send(&device, $sent)
+        device.released = false
+        self.shareClip(&device)
+        self.carryDrag(&device)
+        self.emitId("entered", device.id)
+    }
+
+    fn moved(&self, &device placed, event core.EdgeEvent) void {
+        const held = device.ptr.Held(buttonLeft())
+        var move = device.ptr.Move(event.X, event.Y)
+        const dragging = device.linked && self.share.CanDrag() && (held || device.holdsOffer)
+        if move.Back && dragging {
+            device.link.LeaveDrag()
+            device.flushLink()
+        }
+        const sent = replace move.Events with emptyEvents()
+        self.send(&device, $sent)
+        if move.Back {
+            const waitBack = dragging && !device.holdsOffer
+            self.leave(&device, event.Edge, move.Position, waitBack)
+        }
+    }
+
+    fn windowEntered(&self, &device placed, event core.EdgeEvent) void {
+        var writer = gojson.NewWriter()
+        writer.Open()
+        writer.Key("app_id")
+        writer.Text(event.AppID)
+        writer.Key("event")
+        writer.Text("window")
+        writer.Key("fraction")
+        writer.Raw(reals.Shortest(event.Y))
+        writer.Key("id")
+        writer.Text(device.id)
+        writer.Key("output")
+        writer.Text(device.output)
+        writer.Key("pid")
+        writer.Int(i64.From(event.PID))
+        writer.Key("side")
+        writer.Text(core.SideName(sideNumber(device.side)))
+        writer.Key("state")
+        writer.Text("entered")
+        writer.Close()
+        self.emitted(writer)
+    }
+
+    fn emitWindow(&self, &device placed, state String) void {
+        var writer = gojson.NewWriter()
+        writer.Open()
+        writer.Key("event")
+        writer.Text("window")
+        writer.Key("id")
+        writer.Text(device.id)
+        writer.Key("state")
+        writer.Text(state)
+        writer.Close()
+        self.emitted(writer)
+    }
+
+    fn leftEdge(&self, &device placed, event core.EdgeEvent) void {
+        if device.holdsOffer && device.linked {
+            device.link.LeaveDrag()
+            device.flushLink()
+        }
+        self.dropDrag(&device)
+        const sent = device.ptr.Leave()
+        self.send(&device, $sent)
+        device.lastCross = nowMilliseconds()
+        if self.active == device.id {
+            self.active = ""
+        }
+        var writer = gojson.NewWriter()
+        writer.Open()
+        writer.Key("event")
+        writer.Text("left")
+        writer.Key("id")
+        writer.Text(device.id)
+        writer.Key("reason")
+        writer.Text(leftReason(event.Code))
+        writer.Close()
+        self.emitted(writer)
+    }
+
+    // Follows the drags: the one carried over, the one given back, and
+    // what local programs ask of them.
+    fn dragsDone(&self) void {
+        var asked = self.share.TakeRequests()
+        self.provide(&asked, self.dragOwner, true)
+        match self.share.TakeDragOutcome() {
+            Some(dropped): {
+                self.share.CloseDrag()
+                self.dragging = false
+            }
+            None: {}
+        }
+        if self.lookupStage == 1 {
+            const lookup = match self.share.TakeLookup() {
+                Some(found): found
+                None: {
+                    return
+                }
+            }
+            if !lookup.Present || lookup.Failure != "" {
+                self.lookupStage = 0
+                return
+            }
+            self.share.ReadDrag()
+            self.lookupStage = 2
+            return
+        }
+        if self.lookupStage != 2 return
+        const read = match self.share.TakeRead() {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        self.lookupStage = 0
+        var done = read
+        var items = replace done.Items with core.NoClipItems()
+        var device = match self.take(self.lookupFor) {
+            Some(found): found
+            None: {
+                self.share.CloseDragOffer()
+                return
+            }
+        }
+        self.carried(&device, done.Failure, &items)
+        self.put($device)
+    }
+
+    // Offers the Core a drag read off this desktop as the pointer crossed.
+    fn carried(&self, &device placed, failure String, &items core.ClipItems) void {
+        if self.active != device.id || !device.linked || failure != "" || items.Len() == 0 {
+            self.share.CloseDragOffer()
+            return
+        }
+        if device.released {
+            self.share.FinishDrag(false)
+            self.share.CloseDragOffer()
+            return
+        }
+        self.dropDrag(&device)
+        device.holdsOffer = true
+        device.ptr.Assume(buttonLeft())
+        match device.link.OfferDrag(&items) {
+            Ok: {}
+            Err(reason): note(device.id + ": drag: " + reason)
+        }
+        device.flushLink()
+    }
+
+    // Reads the clipboard: a change is shared with the active Core, what
+    // a local program pastes is answered.
+    fn dispatchClipboard(&self) void {
+        var board = replace self.clipboard with .None
+        var handle = match board {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        match handle.Dispatch() {
+            Ok: {}
+            Err(reason): note("clipboard: " + reason)
+        }
+        const changed = handle.TakeChanged()
+        const read = handle.TakeRead()
+        var asked = handle.TakeRequests()
+        self.clipboard = .Some(handle)
+        match read {
+            Some(found): self.offer($found)
+            None: {}
+        }
+        self.provide(&asked, self.boardOwner, false)
+        if !changed return
+        self.clipGen += 1
+        if self.active == "" return
+        var device = match self.take(self.active) {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        self.shareClip(&device)
+        self.put($device)
+    }
+
+    fn offer(&self, $read own core.ClipboardRead) void {
+        var done = read
+        if done.Failure != "" return
+        var device = match self.take(self.readFor) {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        var items = replace done.Items with core.NoClipItems()
+        if device.linked && items.Len() > 0 {
+            match device.link.Offer(&items) {
+                Ok: {}
+                Err(reason): note(device.id + ": clipboard: " + reason)
+            }
+            device.flushLink()
+        }
+        self.put($device)
+    }
+
+    // Answers what local programs paste from a Core, at once or once
+    // the files behind it arrived.
+    fn provide(
+        &self,
+        &asked collections.Queue<own core.ClipRequest>,
+        owner String,
+        shared bool
+    ) void {
+        if asked.Len() == 0 return
+        var device = match self.take(owner) {
+            Some(found): found
+            None: {
+                self.refuse(&asked, shared)
+                return
+            }
+        }
+        while asked.Len() > 0 {
+            const request = match asked.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            if shared {
+                self.shareTokens.Enqueue(request.Token)
+            }
+            if !device.linked {
+                self.answer(request.Token, bytes.FromText(""))
+                continue
+            }
+            const given = device.link.Provide(
+                request.Provider,
+                request.Mime,
+                request.Data,
+                request.Token,
+                nowMicroseconds()
+            )
+            match given {
+                Some(data): self.answer(request.Token, data)
+                None: {}
+            }
+        }
+        device.flushLink()
+        self.put($device)
+    }
+
+    fn refuse(&self, &asked collections.Queue<own core.ClipRequest>, shared bool) void {
+        while asked.Len() > 0 {
+            match asked.Dequeue() {
+                Some(request): {
+                    if shared {
+                        self.shareTokens.Enqueue(request.Token)
+                    }
+                    self.answer(request.Token, bytes.FromText(""))
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn answer(&self, token u64, data bytes.Bytes) void {
+        var count = self.shareTokens.Len()
+        var shared = false
+        while count > 0 {
+            count -= 1
+            match self.shareTokens.Dequeue() {
+                Some(one): {
+                    if one == token {
+                        shared = true
+                        continue
+                    }
+                    self.shareTokens.Enqueue(one)
+                }
+                None: {}
+            }
+        }
+        if shared {
+            self.share.Answer(token, data)
+            return
+        }
+        var board = replace self.clipboard with .None
+        match board {
+            Some(found): {
+                var handle = found
+                handle.Answer(token, data)
+                self.clipboard = .Some(handle)
+            }
+            None: {}
+        }
+    }
+
+    // Acts on what a Core's pasteboard told.
+    fn pasted(&self, &device placed, $event own core.PasteEvent) void {
+        var told = event
+        while told.Ready.Len() > 0 {
+            match told.Ready.Dequeue() {
+                Some(one): self.answer(one.Token, one.Data)
+                None: {}
+            }
+        }
+        match told.Kind {
+            Apply: {
+                var board = replace self.clipboard with .None
+                match board {
+                    Some(found): {
+                        var handle = found
+                        const provider = told.Provider
+                        handle.SetWith(&told.Items, provider)
+                        self.boardOwner = text.Copy(device.id)
+                        self.clipboard = .Some(handle)
+                    }
+                    None: {}
+                }
+            }
+            DragBack: {
+                if device.backPending {
+                    const provider = told.Provider
+                    self.comeBack(&device, &told.Items, provider)
+                }
+            }
+            DragDone: self.finishDrag(&device, told.Dropped)
+            Drag: {}
+            DragLeave: {}
+            Nothing: {}
+        }
+    }
+}

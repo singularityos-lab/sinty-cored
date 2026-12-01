@@ -1,0 +1,92 @@
+package sinty.screen
+
+import sinty.core
+import std.bytes
+import std.text
+import texts
+import v4l2
+
+// Opens decoders on the hardware codecs found at start, each kept as
+// the line `v4l2.Codec.Text` writes.
+struct hardwareDecoders implements core.ScreenDecoders {
+    codecs texts.List
+
+    fn Open(&self, format u32, width u64, height u64) Result<own core.ScreenDecoder, String> {
+        var index = 0
+        while index < self.codecs.Len() {
+            const line = self.codecs.At(index)
+            index += 1
+            const codec = match v4l2.ParseCodec(line) {
+                Some(found): found
+                None: {
+                    continue
+                }
+            }
+            if codec.Format != u64.From(format) continue
+            const made = v4l2.NewDecoder(codec, width, height) else reason {
+                return .Err(reason)
+            }
+            return .Ok(own hardwareDecoder { decoder = made })
+        }
+        .Err(v4l2.NoDevice())
+    }
+}
+
+// Decodes frames on a hardware decoder.
+struct hardwareDecoder implements core.ScreenDecoder {
+    decoder own v4l2.Decoder
+
+    fn Decode(&self, data bytes.Bytes) Result<Option<own bytes.Bytes>, String> {
+        const picture = self.decoder.Decode(data) else reason {
+            return .Err(reason)
+        }
+        const size = picture.Len() else {
+            return .Ok(.None)
+        }
+        if size == 0 return .Ok(.None)
+        .Ok(.Some(picture))
+    }
+
+    fn Close(&self) void {
+        self.decoder.Close()
+    }
+}
+
+// Finds the hardware decoders of a folder, each as a line to open later.
+fn foundDecoders(dir String, helper String) texts.List {
+    var out = texts.NewList()
+    if dir == "" return out
+    var nodes = v4l2.ProxyNodes()
+    var found = v4l2.FindAll(dir, helper, &nodes, false)
+    while found.Len() > 0 {
+        match found.Dequeue() {
+            Some(codec): out.Append(codec.Text())
+            None: {}
+        }
+    }
+    out
+}
+
+// Names the formats of the decoders, as the screen offers them.
+fn decoderNames(codecs texts.List) texts.List {
+    var out = texts.NewList()
+    var index = 0
+    while index < codecs.Len() {
+        match v4l2.ParseCodec(codecs.At(index)) {
+            Some(codec): out.Append(v4l2.Name(codec.Format))
+            None: {}
+        }
+        index += 1
+    }
+    out
+}
+
+fn copied(list texts.List) texts.List {
+    var out = texts.NewList()
+    var index = 0
+    while index < list.Len() {
+        out.Append(text.Copy(list.At(index)))
+        index += 1
+    }
+    out
+}

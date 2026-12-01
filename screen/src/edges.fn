@@ -1,0 +1,513 @@
+package sinty.screen
+
+import gojson
+import linux
+import reals
+import sinty.core
+import sintysystem
+import std.bytes
+import std.collections
+import std.text
+
+fn edgeSignals() u64 {
+    1
+}
+
+fn edgeInput() u64 {
+    2
+}
+
+fn edgeShare() u64 {
+    3
+}
+
+fn edgeClipboard() u64 {
+    4
+}
+
+// Hands this desktop's pointer and keyboard to the Cores placed beside
+// its outputs, driven by commands on standard input.
+struct edges {
+    name String
+    layout String
+    share own core.WaylandShare
+    clipboard Option<own core.WaylandClipboard>
+    clipGen i64
+    readFor String
+    boardOwner String
+    dragOwner String
+    dragging bool
+    lookupFor String
+    lookupStage u64
+    shareTokens own collections.Queue<u64>
+    devices own collections.Queue<own placed>
+    active String
+    probe u32
+    gen u64
+    rearmAt u64
+    poller own linux.Poller
+    signals i32
+    given own commands
+    done bool
+    failed bool
+
+    fn take(&self, id String) Option<own placed> {
+        var count = self.devices.Len()
+        while count > 0 {
+            count -= 1
+            const next = match self.devices.Dequeue() {
+                Some(found): found
+                None: {
+                    return .None
+                }
+            }
+            if next.id == id return .Some(next)
+            self.devices.Enqueue($next)
+        }
+        .None
+    }
+
+    fn put(&self, $device own placed) void {
+        self.devices.Enqueue($device)
+    }
+
+    fn takeEdge(&self, edge u32) Option<own placed> {
+        var count = self.devices.Len()
+        while count > 0 {
+            count -= 1
+            const next = match self.devices.Dequeue() {
+                Some(found): found
+                None: {
+                    return .None
+                }
+            }
+            if next.edge != 0 && next.edge == edge return .Some(next)
+            self.devices.Enqueue($next)
+        }
+        .None
+    }
+
+    fn takeToken(&self, token u64) Option<own placed> {
+        var count = self.devices.Len()
+        while count > 0 {
+            count -= 1
+            const next = match self.devices.Dequeue() {
+                Some(found): found
+                None: {
+                    return .None
+                }
+            }
+            if next.token() == token return .Some(next)
+            self.devices.Enqueue($next)
+        }
+        .None
+    }
+
+    fn emitted(&self, writer gojson.Writer) void {
+        if !emit(writer) {
+            self.failed = true
+            self.done = true
+        }
+    }
+
+    fn emitOutputs(&self) void {
+        var writer = gojson.NewWriter()
+        writer.Open()
+        writer.Key("event")
+        writer.Text("outputs")
+        writer.Key("outputs")
+        writer.OpenList()
+        var outputs = self.share.Outputs()
+        while outputs.Len() > 0 {
+            const one = match outputs.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            var scale = one.Scale
+            if scale < 1 {
+                scale = 1
+            }
+            writer.Open()
+            writer.Key("height")
+            writer.Int(one.H / scale)
+            writer.Key("name")
+            writer.Text(one.Name)
+            writer.Key("width")
+            writer.Int(one.W / scale)
+            writer.Key("x")
+            writer.Int(one.X)
+            writer.Key("y")
+            writer.Int(one.Y)
+            writer.Close()
+        }
+        writer.CloseList()
+        writer.Close()
+        self.emitted(writer)
+    }
+
+    fn emitIdError(&self, event String, id String, reason String) void {
+        var writer = gojson.NewWriter()
+        writer.Open()
+        writer.Key("error")
+        writer.Text(reason)
+        writer.Key("event")
+        writer.Text(event)
+        writer.Key("id")
+        writer.Text(id)
+        writer.Close()
+        self.emitted(writer)
+    }
+
+    fn emitId(&self, event String, id String) void {
+        var writer = gojson.NewWriter()
+        writer.Open()
+        writer.Key("event")
+        writer.Text(event)
+        writer.Key("id")
+        writer.Text(id)
+        writer.Close()
+        self.emitted(writer)
+    }
+
+    // Acts on the commands that came on standard input.
+    fn commanded(&self) void {
+        self.given.Read()
+        while !self.done {
+            const line = match self.given.Next() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            const order = match parseCommand(line, "main.command") {
+                Some(found): found
+                None: {
+                    note("command ignored: " + line)
+                    continue
+                }
+            }
+            self.command(order)
+        }
+        if self.given.Ended {
+            self.done = true
+        }
+    }
+
+    fn command(&self, order command) void {
+        if order.Cmd == "quit" {
+            self.done = true
+            return
+        }
+        if order.Cmd == "place" {
+            self.place(order)
+            return
+        }
+        if order.Cmd == "forget" {
+            self.forget(order.ID)
+            return
+        }
+        if order.Cmd == "outputs" {
+            self.emitOutputs()
+            return
+        }
+        if order.Cmd != "probe" return
+        if order.On && self.probe == 0 {
+            self.probe = self.share.Probe()
+            return
+        }
+        if !order.On && self.probe != 0 {
+            self.share.Drop(self.probe)
+            self.probe = 0
+        }
+    }
+
+    fn place(&self, order command) void {
+        const side = match sideOf(order.Side) {
+            Some(found): found
+            None: {
+                self.misplaced(order.ID)
+                return
+            }
+        }
+        if order.ID == "" || order.State == "" || order.Output == "" || order.End <= order.Start {
+            self.misplaced(order.ID)
+            return
+        }
+        self.forget(order.ID)
+        self.gen += 1
+        var store = core.NewStore(
+            order.State,
+            sintysystem.NewHelperTPM(core.PathIn(order.State, "tpm"))
+        )
+        var loaded = store.Load()
+        if brokenSeal(loaded) {
+            loaded = store.Recover()
+        }
+        const kept = match loaded {
+            Ok(found): found
+            Err(error): {
+                self.emitIdError("error", order.ID, core.DescribeVault(error))
+                return
+            }
+        }
+        var term = core.NewTerminal(self.name, self.layout, order.State)
+        term.InputOnly = true
+        const length = reals.Of(order.End - order.Start)
+        var device = own placed {
+            id = text.Copy(order.ID)
+            core = text.Copy(order.Core)
+            output = text.Copy(order.Output)
+            side = side
+            start = order.Start
+            end = order.End
+            gen = self.gen
+            me = kept.Identity.Copy()
+            term = term
+            stage = .Waiting
+            until = 0
+            want = ""
+            public = bytes.FromText("")
+            probe = -1
+            socket = -1
+            address = ""
+            reader = core.NewWireReader()
+            opening = .None
+            session = .None
+            w = 0
+            h = 0
+            edge = 0
+            ptr = core.NewSharePointer(side, length)
+            armed = false
+            lastCross = 0
+            pressing = false
+            reportedProgress = 0.0
+            sentClip = -1
+            link = core.NewPasteLink("", core.NoCarryOwner())
+            linked = false
+            holdsOffer = false
+            released = false
+            backPending = false
+            backEdge = 0
+            backPos = 0.0
+            backAt = 0
+        }
+        self.attempt(&device)
+        self.put($device)
+    }
+
+    fn misplaced(&self, id String) void {
+        self.emitIdError(
+            "error",
+            id,
+            "a placement needs an id, a state, an output, a side and a stretch"
+        )
+    }
+
+    fn forget(&self, id String) void {
+        var device = match self.take(id) {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        self.dropDrag(&device)
+        self.unbind(&device)
+        device.release(self.poller)
+    }
+
+    fn unbind(&self, &device placed) void {
+        if device.edge == 0 return
+        if self.active == device.id {
+            const leaving = device.ptr.Leave()
+            self.send(&device, $leaving)
+            self.active = ""
+        }
+        self.share.Drop(device.edge)
+        device.edge = 0
+    }
+
+    // Sends input to the Core of a device, when it is connected.
+    fn send(&self, &device placed, $events own collections.Queue<core.InputEvent>) void {
+        if events.Len() == 0 || !device.live() return
+        const data = core.EncodeInput($events) else reason {
+            note(device.id + ": " + reason)
+            return
+        }
+        match device.send(core.StreamInput(), data) {
+            Ok: {}
+            Err(reason): note(device.id + ": " + reason)
+        }
+    }
+
+    // Tells the Core how near the pointer is to its edge.
+    fn approach(&self, &device placed, fraction f64, progress f64) void {
+        if progress > 0.0 && progress < 1.0 && progress - device.reportedProgress < 0.02 &&
+            progress > device.reportedProgress {
+            return
+        }
+        device.reportedProgress = progress
+        const value = match i32.From(reals.Whole(progress * 1000.0)) {
+            Ok(found): found
+            Err(error): 0
+        }
+        const across = match u16.From(reals.Whole(reals.Clamped(fraction, 0.0, 1.0) * 65535.0)) {
+            Ok(found): found
+            Err(error): 0
+        }
+        var events = emptyEvents()
+        events.Enqueue(core.InputEvent {
+            Kind = .Approach
+            Code = facing(device.side)
+            Value = value
+            X = across
+            Y = 0
+        })
+        self.send(&device, $events)
+    }
+
+    // Shares the clipboard with a device once per change.
+    fn shareClip(&self, &device placed) void {
+        if !device.linked || device.sentClip == self.clipGen return
+        device.sentClip = self.clipGen
+        var board = replace self.clipboard with .None
+        match board {
+            Some(found): {
+                var handle = found
+                handle.StartRead()
+                self.readFor = text.Copy(device.id)
+                self.clipboard = .Some(handle)
+            }
+            None: {}
+        }
+    }
+
+    // Looks for a drag going on as the pointer crosses, to carry it over.
+    fn carryDrag(&self, &device placed) void {
+        if !device.linked || !self.share.CanDrag() return
+        self.share.StartLookup()
+        self.lookupFor = text.Copy(device.id)
+        self.lookupStage = 1
+    }
+
+    fn finishDrag(&self, &device placed, dropped bool) void {
+        if !device.holdsOffer return
+        self.share.FinishDrag(dropped)
+        self.dropDrag(&device)
+    }
+
+    fn dropDrag(&self, &device placed) void {
+        if device.holdsOffer {
+            self.share.CloseDragOffer()
+            device.holdsOffer = false
+        }
+        device.backPending = false
+    }
+
+    fn leave(&self, &device placed, edge u32, position f64, waitBack bool) void {
+        if device.holdsOffer {
+            self.share.CloseDragOffer()
+            device.holdsOffer = false
+        }
+        if !waitBack {
+            self.share.Release(edge, position)
+            return
+        }
+        device.backPending = true
+        device.backEdge = edge
+        device.backPos = position
+        device.backAt = nowMilliseconds() + backWait()
+    }
+
+    // Lets the pointer back, carrying a drag the Core gave back.
+    fn comeBack(&self, &device placed, &items core.ClipItems, provider u64) void {
+        device.backPending = false
+        self.share.Release(device.backEdge, device.backPos)
+        if items.Len() == 0 || device.released return
+        if self.dragging {
+            self.share.CancelDrag()
+            self.share.CloseDrag()
+            self.dragging = false
+        }
+        match self.share.StartDrag(&items, provider) {
+            Ok: {
+                self.dragging = true
+                self.dragOwner = text.Copy(device.id)
+            }
+            Err(reason): note(device.id + ": drag: " + reason)
+        }
+    }
+}
+
+fn serveEdges(name String, layout String) i32 {
+    const share = core.OpenShare(core.WaylandSocket()) else reason {
+        var writer = gojson.NewWriter()
+        writer.Open()
+        writer.Key("error")
+        writer.Text(reason)
+        writer.Key("event")
+        writer.Text("unavailable")
+        writer.Close()
+        // The exit code tells the failure when nobody reads the event.
+        discard emit(writer)
+        return 1
+    }
+    const made = edgesOf(name, layout, $share) else reason {
+        return fatal(reason)
+    }
+    var running = made
+    running.Run()
+}
+
+fn edgesOf(name String, layout String, $share own core.WaylandShare) Result<own edges, String> {
+    const signals = linux.WatchSignals("15 2") else error {
+        return .Err("signals: " + linux.Describe(error))
+    }
+    const poller = linux.NewPoller() else error {
+        return .Err("poller: " + linux.Describe(error))
+    }
+    poller.Watch(signals, edgeSignals()) else error {
+        return .Err("signals: " + linux.Describe(error))
+    }
+    const given = newCommands()
+    poller.Watch(0, edgeInput()) else error {
+        return .Err("input: " + linux.Describe(error))
+    }
+    poller.Watch(share.Descriptor(), edgeShare()) else error {
+        return .Err("share: " + linux.Describe(error))
+    }
+    var clipboard Option<own core.WaylandClipboard> = .None
+    match core.OpenClipboard(core.WaylandSocket()) {
+        Ok(found): {
+            // Without the watch the clipboard is read at the next wake.
+            discard poller.Watch(found.Descriptor(), edgeClipboard())
+            clipboard = .Some(found)
+        }
+        Err(reason): note("clipboard not shared: " + reason)
+    }
+    .Ok(own edges {
+        name = text.Copy(name)
+        layout = text.Copy(layout)
+        share = share
+        clipboard = clipboard
+        clipGen = 0
+        readFor = ""
+        boardOwner = ""
+        dragOwner = ""
+        dragging = false
+        lookupFor = ""
+        lookupStage = 0
+        shareTokens = collections.NewQueue<u64>()
+        devices = collections.NewQueue<own placed>()
+        active = ""
+        probe = 0
+        gen = 0
+        rearmAt = nowMilliseconds() + rearmEvery()
+        poller = poller
+        signals = signals
+        given = given
+        done = false
+        failed = false
+    })
+}

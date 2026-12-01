@@ -1,0 +1,14 @@
+format foundation.package/v1
+name sinty.screen
+version 1.0.0
+language 1
+source src
+dependency sinty.core 1.0.0 path ../core
+dependency flags ^0.1.0 registry foundation
+dependency gojson ^0.1.0 registry foundation
+dependency linux ^0.1.45 registry foundation
+dependency sintysystem ^0.1.1 registry foundation
+dependency sysfiles ^0.1.4 registry foundation
+dependency texts ^0.1.10 registry foundation
+dependency v4l2 ^0.1.2 registry foundation
+dependency reals ^0.1.1 registry foundation
