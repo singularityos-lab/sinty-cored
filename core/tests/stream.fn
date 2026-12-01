@@ -1,0 +1,253 @@
+package sinty.core
+
+import std.bytes
+import std.collections
+import std.format
+import texts
+
+test "size and coded heads are the bytes the Go service writes" {
+    expect(texts.Hex(SizeMessage(1920, 1080)) == "07800438")
+    expect(texts.Hex(SizeMessage(0 - 5, 70000)) == "0000ffff")
+    expect(texts.Hex(CodedHeader(875967048, 70000, 720)) == "34363248117002d0")
+    const zero = texts.FromHex("00000438") else {
+        panic("hex")
+    }
+    match ParseSize(zero) {
+        Some(found): panic("a zero side was read")
+        None: {}
+    }
+    const coded = texts.FromHex("010203040002000309") else {
+        panic("hex")
+    }
+    match ParseCoded(coded) {
+        Some(frame): {
+            expect(frame.Format == 16909060)
+            expect(frame.Width == 2 && frame.Height == 3)
+            expect(texts.Hex(frame.Data) == "09")
+        }
+        None: panic("coded")
+    }
+}
+
+fn event(kind InputKind, code u32, value i32, x u16) InputEvent {
+    InputEvent { Kind = kind Code = code Value = value X = x Y = 7 }
+}
+
+test "approaches leave the input and keep where the pointer heads" {
+    var events = collections.NewQueue<InputEvent>()
+    events.Enqueue(event(.Motion, 0, 0, 10))
+    events.Enqueue(event(.Approach, 2, 2000, 65535))
+    events.Enqueue(event(.Approach, 4, 500, 0))
+    events.Enqueue(event(.Approach, 1, 0 - 3, 0))
+    events.Enqueue(event(.Key, 30, 1, 0))
+    var split = SplitApproaches($events)
+    expect(split.Events.Len() == 2)
+    expect(split.Approaches.Len() == 2)
+    match split.Approaches.Dequeue() {
+        Some(found): {
+            expect(found.Side == 2)
+            expect(found.Position == 1.0)
+            expect(found.Progress == 1.0)
+        }
+        None: panic("approach")
+    }
+    match split.Approaches.Dequeue() {
+        Some(found): expect(found.Side == 1 && found.Progress == 0.0)
+        None: panic("approach")
+    }
+}
+
+struct recordingSink implements StreamSink {
+    log String
+
+    fn MoveTo(&self, x u32, y u32, w u32, h u32) void {
+        self.log += "move " + format.U32(x) + " " + format.U32(y) + " " + format.U32(w) + ";"
+    }
+
+    fn Button(&self, code u32, pressed bool) void {
+        self.log += "button " + format.U32(code) + " " + format.Bool(pressed) + ";"
+    }
+
+    fn Scroll(&self, vertical bool, steps i32) void {
+        self.log += "scroll " + format.Bool(vertical) + " " + format.I32(steps) + ";"
+    }
+
+    fn Key(&self, code u32, pressed bool) void {
+        self.log += "key " + format.U32(code) + " " + format.Bool(pressed) + ";"
+    }
+
+    fn Flush(&self) Result<void, String> {
+        self.log += "flush"
+        .Ok
+    }
+}
+
+test "input plays on the sink in order and flushes once" {
+    var events = collections.NewQueue<InputEvent>()
+    events.Enqueue(event(.Motion, 0, 0, 10))
+    events.Enqueue(event(.Button, 272, 1, 0))
+    events.Enqueue(event(.Wheel, 0, 0 - 2, 0))
+    events.Enqueue(event(.Wheel, 1, 3, 0))
+    events.Enqueue(event(.Key, 30, 0, 0))
+    var sink = recordingSink { log = "" }
+    ApplyInput(&sink, $events)
+    const want = "move 10 7 65535;button 272 true;scroll true -2;scroll false 3;" +
+        "key 30 false;flush"
+    expect(sink.log == want)
+}
+
+fn solidFrame(width u32, height u32, shade u64) own StreamFrame {
+    const size = u64.From(width) * u64.From(height) * 4
+    const madeOut = bytes.NewBuilder(size) else {
+        panic("builder")
+    }
+    var out = madeOut
+    var index u64 = 0
+    while index < size {
+        out.WriteByte(shade) else {
+            panic("write")
+        }
+        index += 1
+    }
+    const made = out.Finish() else {
+        panic("finish")
+    }
+    own StreamFrame {
+        Width = width
+        Height = height
+        Stride = u64.From(width) * 4
+        Pixels = made
+    }
+}
+
+fn sentFrame(&sender StreamSender, frame StreamFrame) Option<own StreamOut> {
+    const made = sender.Frame(frame) else reason {
+        panic(reason)
+    }
+    made
+}
+
+test "frames wait for credits and an unchanged frame gives its credit back" {
+    const madeSender = NewStreamSender(1, 2, .None) else reason {
+        panic(reason)
+    }
+    var sender = madeSender
+    expect(sender.Ready() && !sender.OnDamage())
+    sender.Take()
+    match sentFrame(&sender, solidFrame(80, 70, 9)) {
+        Some(out): expect(out.Kind == StreamVideo())
+        None: panic("first frame")
+    }
+    expect(sender.OnDamage())
+    sender.Take()
+    expect(!sender.Ready())
+    match sentFrame(&sender, solidFrame(80, 70, 9)) {
+        Some(out): panic("an unchanged frame was sent")
+        None: {}
+    }
+    expect(sender.Ready())
+    sender.Take()
+    expect(!sender.Ready())
+    const shown = sender.Received(StreamShown(), bytes.FromText("")) else reason {
+        panic(reason)
+    }
+    expect(shown.Events.Len() == 0 && !shown.Carried)
+    expect(sender.Ready())
+    sender.Refund()
+    sender.Refund()
+    sender.Take()
+    sender.Take()
+    expect(!sender.Ready())
+}
+
+test "carried messages and input come out of what the screen sends" {
+    const madeSender = NewStreamSender(1, 0, .None) else reason {
+        panic(reason)
+    }
+    var sender = madeSender
+    const clip = sender.Received(StreamClip(), bytes.FromText("data")) else reason {
+        panic(reason)
+    }
+    expect(clip.Carried && clip.Kind == StreamClip() && texts.Lossy(clip.Data) == "data")
+    var events = collections.NewQueue<InputEvent>()
+    events.Enqueue(event(.Key, 30, 1, 0))
+    events.Enqueue(event(.Approach, 0, 500, 0))
+    const encoded = EncodeInput($events) else reason {
+        panic(reason)
+    }
+    const input = sender.Received(StreamInput(), encoded) else reason {
+        panic(reason)
+    }
+    expect(input.Events.Len() == 1 && input.Approaches.Len() == 1 && !input.Carried)
+    const ignored = sender.Received(StreamSize(), bytes.FromText("xxxx")) else reason {
+        panic(reason)
+    }
+    expect(ignored.Events.Len() == 0 && !ignored.Carried)
+    match sender.Received(StreamInput(), bytes.FromText("bad")) {
+        Ok(found): panic("damaged input was read")
+        Err(reason): expect(reason == "damaged input event")
+    }
+}
+
+struct fakeCoder implements StreamCoder {
+    calls u64
+    failAt u64
+
+    fn Encode(&self, pixels bytes.Bytes, stride u64) Result<own bytes.Bytes, String> {
+        self.calls += 1
+        if self.calls == self.failAt return .Err("coder broke")
+        if self.calls == 1 return .Ok(bytes.FromText(""))
+        .Ok(bytes.FromText("frame"))
+    }
+
+    fn Format(self) u32 {
+        875967048
+    }
+
+    fn Close(&self) void {}
+}
+
+struct fakeHardware implements StreamHardware {
+    opened u64
+    failAt u64
+
+    fn Open(&self, width u32, height u32) Result<own StreamCoder, String> {
+        self.opened += 1
+        .Ok(own fakeCoder { calls = 0 failAt = self.failAt })
+    }
+}
+
+test "a hardware coder is used until it fails, then tiles take over for good" {
+    const hardware Option<own StreamHardware> = .Some(own fakeHardware { opened = 0 failAt = 3 })
+    const madeSender = NewStreamSender(1, 2, $hardware) else reason {
+        panic(reason)
+    }
+    var sender = madeSender
+    sender.Take()
+    match sentFrame(&sender, solidFrame(16, 16, 1)) {
+        Some(out): panic("a held-back frame was sent")
+        None: {}
+    }
+    expect(sender.Ready())
+    sender.Take()
+    match sentFrame(&sender, solidFrame(16, 16, 1)) {
+        Some(out): {
+            expect(out.Kind == StreamCoded())
+            expect(texts.Hex(out.Data) == "34363248001000106672616d65")
+        }
+        None: panic("coded frame")
+    }
+    match sentFrame(&sender, solidFrame(16, 16, 1)) {
+        Some(out): expect(out.Kind == StreamVideo())
+        None: panic("tiles after the coder broke")
+    }
+    match sentFrame(&sender, solidFrame(32, 16, 1)) {
+        Some(out): expect(out.Kind == StreamVideo())
+        None: panic("tiles stay")
+    }
+}
+
+test "the stopped notice reads as the Go service writes it" {
+    const notice = StoppedNotice()
+    expect(notice.Kind == 3 && texts.Lossy(notice.Data) == "stopped")
+}

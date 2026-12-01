@@ -1,0 +1,565 @@
+package sinty.core
+
+import pixels
+import reals
+import std.bytes
+import std.collections
+
+// Returns the kind of a message that carries a frame of tiles.
+fn StreamVideo() u64 {
+    1
+}
+
+// Returns the kind of a message that carries input events.
+fn StreamInput() u64 {
+    2
+}
+
+// Returns the kind of a message that says the stream ended.
+fn StreamNotice() u64 {
+    3
+}
+
+// Returns the kind of a message that carries a frame a hardware coder
+// made.
+fn StreamCoded() u64 {
+    4
+}
+
+// Returns the kind of a message that says a frame was shown.
+fn StreamShown() u64 {
+    5
+}
+
+// Returns the kind of a message that carries the size of the desktop.
+fn StreamSize() u64 {
+    6
+}
+
+// Returns the kind of a message that carries the clipboard.
+fn StreamClip() u64 {
+    7
+}
+
+// Returns the kind of a message that asks for a file.
+fn StreamFileAsk() u64 {
+    8
+}
+
+// Returns the kind of a message that carries part of a file.
+fn StreamFileData() u64 {
+    9
+}
+
+// Returns the kind of a message that starts a drag.
+fn StreamDrag() u64 {
+    10
+}
+
+// Returns the kind of a message that ends a drag with a drop.
+fn StreamDragDone() u64 {
+    11
+}
+
+// Returns the kind of a message that says a drag left.
+fn StreamDragLeave() u64 {
+    12
+}
+
+// Returns the kind of a message that brings a drag back.
+fn StreamDragBack() u64 {
+    13
+}
+
+// Tells whether a kind is carried through to whoever handles the
+// clipboard, files and drags.
+fn StreamCarried(kind u64) bool {
+    kind >= StreamClip() && kind <= StreamDragBack()
+}
+
+// Names the feature of a screen that says when it showed a frame.
+fn FeatureShown() String {
+    "shown"
+}
+
+// Names the feature of a screen that inflates split tile streams.
+fn FeatureSplit() String {
+    "split-tiles"
+}
+
+// Names the feature of a screen that only sends input.
+fn FeatureInput() String {
+    "input-only"
+}
+
+fn clampedSide(value i64) u64 {
+    if value < 0 return 0
+    if value > 65535 return 65535
+    const fitting = u64.From(value) else {
+        return 0
+    }
+    fitting
+}
+
+// Writes the size of a desktop, each side clamped to 16 bits.
+fn SizeMessage(width i64, height i64) own bytes.Bytes {
+    const made = bytes.NewBuilder(4) else {
+        return bytes.FromText("")
+    }
+    var out = made
+    // Four bytes always fit a builder made for four.
+    discard putBig16(&out, clampedSide(width))
+    // Four bytes always fit a builder made for four.
+    discard putBig16(&out, clampedSide(height))
+    const finished = out.Finish() else {
+        return bytes.FromText("")
+    }
+    finished
+}
+
+// A size that came in a message.
+struct StreamSizeOf {
+    // Holds the width.
+    Width u64
+    // Holds the height.
+    Height u64
+}
+
+// Reads a size message; nothing when it is not four bytes or a side is
+// zero.
+fn ParseSize(data bytes.Bytes) Option<StreamSizeOf> {
+    if lengthOf(data) != 4 return .None
+    const width = big16At(data, 0)
+    const height = big16At(data, 2)
+    if width == 0 || height == 0 return .None
+    .Some(StreamSizeOf { Width = width Height = height })
+}
+
+// Writes the head of a coded frame: its format and size.
+fn CodedHeader(format u32, width u64, height u64) own bytes.Bytes {
+    const made = bytes.NewBuilder(8) else {
+        return bytes.FromText("")
+    }
+    var out = made
+    // Eight bytes always fit a builder made for eight.
+    discard putBig32(&out, u64.From(format))
+    // Eight bytes always fit a builder made for eight.
+    discard putBig16(&out, width & 65535)
+    // Eight bytes always fit a builder made for eight.
+    discard putBig16(&out, height & 65535)
+    const finished = out.Finish() else {
+        return bytes.FromText("")
+    }
+    finished
+}
+
+// A frame a hardware coder made, as it came off the wire.
+struct CodedFrame {
+    // Holds the format the coder names.
+    Format u32
+    // Holds the width.
+    Width u64
+    // Holds the height.
+    Height u64
+    // Holds the coded data.
+    Data own bytes.Bytes
+}
+
+// Reads a coded frame; nothing when its head is short or a side is zero.
+fn ParseCoded(message bytes.Bytes) Option<own CodedFrame> {
+    const size = lengthOf(message)
+    if size < 8 return .None
+    const format = u32.From(big32At(message, 0)) else {
+        return .None
+    }
+    const width = big16At(message, 4)
+    const height = big16At(message, 6)
+    if width == 0 || height == 0 return .None
+    const data = message.Slice(8, size) else {
+        return .None
+    }
+    .Some(own CodedFrame { Format = format Width = width Height = height Data = data })
+}
+
+// The pointer coming close to an edge of the screen that sent it.
+struct Approach {
+    // Holds the edge, 0 to 3.
+    Side u32
+    // Holds where along the edge, from 0 to 1.
+    Position f64
+    // Holds how close, from 0 to 1.
+    Progress f64
+}
+
+// Input split into what goes to the desktop and the approaches that only
+// tell where the pointer is heading.
+struct SplitInput {
+    // Holds the events for the desktop.
+    Events own collections.Queue<InputEvent>
+    // Holds the approaches.
+    Approaches own collections.Queue<Approach>
+}
+
+// Takes the approaches out of a batch of input events. Approaches to an
+// edge past 3 are dropped.
+fn SplitApproaches($events own collections.Queue<InputEvent>) own SplitInput {
+    var listed = events
+    var kept = collections.NewQueue<InputEvent>()
+    var approaches = collections.NewQueue<Approach>()
+    while listed.Len() > 0 {
+        const next = listed.Dequeue()
+        const event = match next {
+            Some(found): found
+            None: {
+                break
+            }
+        }
+        if !isApproach(event.Kind) {
+            kept.Enqueue(event)
+            continue
+        }
+        if event.Code > 3 continue
+        approaches.Enqueue(Approach {
+            Side = event.Code
+            Position = reals.OfUnsigned(u64.From(event.X)) / 65535.0
+            Progress = reals.Clamped(reals.Of(i64.From(event.Value)) / 1000.0, 0.0, 1.0)
+        })
+    }
+    own SplitInput { Events = kept Approaches = approaches }
+}
+
+fn isApproach(kind InputKind) bool {
+    match kind {
+        Approach: true
+        _: false
+    }
+}
+
+// Where input from a screen lands: a virtual pointer and keyboard.
+contract StreamSink {
+    // Moves the pointer to x of w and y of h.
+    fn MoveTo(&self, x u32, y u32, w u32, h u32) void
+    // Presses or releases a button.
+    fn Button(&self, code u32, pressed bool) void
+    // Scrolls by whole steps.
+    fn Scroll(&self, vertical bool, steps i32) void
+    // Presses or releases a key.
+    fn Key(&self, code u32, pressed bool) void
+    // Sends what was queued.
+    fn Flush(&self) Result<void, String>
+}
+
+// Plays input events on a sink and flushes it.
+fn ApplyInput(&sink StreamSink, $events own collections.Queue<InputEvent>) void {
+    var listed = events
+    while listed.Len() > 0 {
+        const next = listed.Dequeue()
+        match next {
+            Some(event): applyOne(&sink, event)
+            None: {}
+        }
+    }
+    // A sink that cannot flush loses this batch; the next one tries
+    // again, as the Go service does.
+    discard sink.Flush()
+}
+
+fn applyOne(&sink StreamSink, event InputEvent) void {
+    match event.Kind {
+        Motion: sink.MoveTo(u32.From(event.X), u32.From(event.Y), 65535, 65535)
+        Button: sink.Button(event.Code, event.Value != 0)
+        Wheel: sink.Scroll(event.Code == 0, event.Value)
+        Key: sink.Key(event.Code, event.Value != 0)
+        Approach: {}
+    }
+}
+
+// A hardware coder of frames.
+contract StreamCoder {
+    // Codes a frame; nothing when it holds it back for now.
+    fn Encode(&self, pixels bytes.Bytes, stride u64) Result<own bytes.Bytes, String>
+    // Names the format of what it makes.
+    fn Format(self) u32
+    // Lets the hardware go.
+    fn Close(&self) void
+}
+
+// Opens hardware coders for a size of frame.
+contract StreamHardware {
+    // Opens a coder for frames of this size.
+    fn Open(&self, width u32, height u32) Result<own StreamCoder, String>
+}
+
+// A frame captured from the desktop.
+struct StreamFrame {
+    // Holds the width.
+    Width u32
+    // Holds the height.
+    Height u32
+    // Holds how many bytes a row takes.
+    Stride u64
+    // Holds the pixels, four bytes each.
+    Pixels own bytes.Bytes
+}
+
+// A message to send.
+struct StreamOut {
+    // Holds the kind.
+    Kind u64
+    // Holds the payload.
+    Data own bytes.Bytes
+}
+
+// What a message from the screen asks of the sender.
+struct StreamIn {
+    // Holds the input for the desktop.
+    Events own collections.Queue<InputEvent>
+    // Holds where the pointer is heading.
+    Approaches own collections.Queue<Approach>
+    // Tells whether the message is carried through as it is.
+    Carried bool
+    // Holds the kind of a carried message.
+    Kind u64
+    // Holds the payload of a carried message.
+    Data own bytes.Bytes
+}
+
+fn noStreamIn() own StreamIn {
+    own StreamIn {
+        Events = collections.NewQueue<InputEvent>()
+        Approaches = collections.NewQueue<Approach>()
+        Carried = false
+        Kind = 0
+        Data = bytes.FromText("")
+    }
+}
+
+// Returns the notice that ends a stream the Core stopped.
+fn StoppedNotice() own StreamOut {
+    own StreamOut { Kind = StreamNotice() Data = bytes.FromText("stopped") }
+}
+
+// Sends the desktop to a screen: frames as tiles or through a hardware
+// coder, at most `InFlight` of them not yet shown when the screen says
+// when it shows them.
+struct StreamSender {
+    inFlight i64
+    credits i64
+    encoder own TileEncoder
+    hardware Option<own StreamHardware>
+    coder Option<own StreamCoder>
+    hasHardware bool
+    hasCoder bool
+    codedWidth u32
+    codedHeight u32
+    first bool
+    screen own pixels.Surface
+
+    // Tells whether a frame may be captured now.
+    fn Ready(self) bool {
+        self.inFlight == 0 || self.credits > 0
+    }
+
+    // Tells whether the next capture should wait for damage: every one
+    // but the first.
+    fn OnDamage(self) bool {
+        !self.first
+    }
+
+    // Spends a credit on a capture about to start.
+    fn Take(&self) void {
+        if self.inFlight > 0 && self.credits > 0 {
+            self.credits -= 1
+        }
+    }
+
+    // Gives a credit back, as when a capture gave nothing to send.
+    fn Refund(&self) void {
+        if self.inFlight > 0 && self.credits < self.inFlight {
+            self.credits += 1
+        }
+    }
+
+    // Reads a message from the screen.
+    fn Received(&self, kind u64, data bytes.Bytes) Result<own StreamIn, String> {
+        var out = noStreamIn()
+        if kind == StreamShown() {
+            self.Refund()
+            return .Ok(out)
+        }
+        if StreamCarried(kind) {
+            out.Carried = true
+            out.Kind = kind
+            out.Data = copiedBytes(data)
+            return .Ok(out)
+        }
+        if kind != StreamInput() return .Ok(out)
+        const events = DecodeInput(data) else reason {
+            return .Err(reason)
+        }
+        var split = SplitApproaches($events)
+        const kept = replace split.Events with collections.NewQueue<InputEvent>()
+        const approaches = replace split.Approaches with collections.NewQueue<Approach>()
+        .Ok(own StreamIn {
+            Events = kept
+            Approaches = approaches
+            Carried = false
+            Kind = kind
+            Data = bytes.FromText("")
+        })
+    }
+
+    fn closeCoder(&self) void {
+        const gone = replace self.coder with .None
+        self.hasCoder = false
+        match gone {
+            Some(found): {
+                var closing = found
+                closing.Close()
+            }
+            None: {}
+        }
+    }
+
+    fn openCoder(&self, width u32, height u32) void {
+        const taken = replace self.hardware with .None
+        var hardware = match taken {
+            Some(found): found
+            None: {
+                self.hasHardware = false
+                return
+            }
+        }
+        self.codedWidth = width
+        self.codedHeight = height
+        match hardware.Open(width, height) {
+            Ok(coder): {
+                self.coder = .Some(coder)
+                self.hasCoder = true
+                self.hardware = .Some(hardware)
+            }
+            Err(reason): {
+                self.hasHardware = false
+            }
+        }
+    }
+
+    // Turns a captured frame into the message to send, or nothing when
+    // it carries no change; nothing refunds its credit.
+    fn Frame(&self, frame StreamFrame) Result<Option<own StreamOut>, String> {
+        self.first = false
+        if self.hasHardware {
+            if !self.hasCoder || self.codedWidth != frame.Width ||
+                self.codedHeight != frame.Height {
+                self.closeCoder()
+                self.openCoder(frame.Width, frame.Height)
+            }
+        }
+        match self.coded(frame) {
+            Some(result): {
+                return result
+            }
+            None: {}
+        }
+        self.tiled(frame)
+    }
+
+    // Codes a frame in hardware; nothing when there is no coder or it
+    // failed, which drops the hardware for good.
+    fn coded(&self, frame StreamFrame) Option<Result<Option<own StreamOut>, String>> {
+        const taken = replace self.coder with .None
+        var coder = match taken {
+            Some(found): found
+            None: {
+                return .None
+            }
+        }
+        const format = coder.Format()
+        match coder.Encode(frame.Pixels, frame.Stride) {
+            Ok(data): {
+                self.coder = .Some(coder)
+                if lengthOf(data) == 0 {
+                    self.Refund()
+                    return .Some(.Ok(.None))
+                }
+                const head = CodedHeader(format, u64.From(frame.Width), u64.From(frame.Height))
+                const whole = Joined(head, data) else {
+                    return .Some(.Err("out of memory"))
+                }
+                return .Some(.Ok(.Some(own StreamOut { Kind = StreamCoded() Data = whole })))
+            }
+            Err(reason): {}
+        }
+        coder.Close()
+        self.hasCoder = false
+        self.hardware = .None
+        self.hasHardware = false
+        self.encoder.Reset()
+        .None
+    }
+
+    fn tiled(&self, frame StreamFrame) Result<Option<own StreamOut>, String> {
+        if self.screen.Width() != frame.Width || self.screen.Height() != frame.Height {
+            const fresh = pixels.NewSurface(frame.Width, frame.Height) else error {
+                return .Err(pixels.Describe(error))
+            }
+            self.screen = fresh
+        }
+        self.screen.Load(frame.Pixels, frame.Stride) else error {
+            return .Err(pixels.Describe(error))
+        }
+        const made = self.encoder.Encode(self.screen) else reason {
+            return .Err(reason)
+        }
+        if lengthOf(made.Message) == 0 {
+            self.Refund()
+            return .Ok(.None)
+        }
+        .Ok(.Some(own StreamOut { Kind = StreamVideo() Data = copiedBytes(made.Message) }))
+    }
+
+    // Lets the hardware go, as when the stream ends.
+    fn Close(&self) void {
+        self.closeCoder()
+    }
+}
+
+fn hardwarePresent(hardware Option<own StreamHardware>) bool {
+    match hardware {
+        Some(found): true
+        None: false
+    }
+}
+
+// Makes a sender that splits frames into up to `parts` streams and keeps
+// at most `inFlight` frames not yet shown, or any number when zero.
+fn NewStreamSender(
+    parts u64,
+    inFlight i64,
+    $hardware Option<own StreamHardware>
+) Result<own StreamSender, String> {
+    const encoder = NewTileEncoder(parts) else reason {
+        return .Err(reason)
+    }
+    const blank = pixels.NewSurface(1, 1) else error {
+        return .Err(pixels.Describe(error))
+    }
+    const present = hardwarePresent(hardware)
+    var credits = inFlight
+    if credits < 0 {
+        credits = 0
+    }
+    .Ok(own StreamSender {
+        inFlight = credits
+        credits = credits
+        encoder = encoder
+        hardware = hardware
+        coder = .None
+        hasHardware = present
+        hasCoder = false
+        codedWidth = 0
+        codedHeight = 0
+        first = true
+        screen = blank
+    })
+}
