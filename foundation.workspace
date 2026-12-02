@@ -1,0 +1,4 @@
+format foundation.workspace/v1
+member core core library
+member sinty-cored sinty-cored
+member sinty-screen sinty-screen

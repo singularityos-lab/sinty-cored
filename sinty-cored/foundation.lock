@@ -11,7 +11,7 @@ package gojson 0.1.0 sha256:cb7c8f5094976b932aa35a3ab81e48391c149270b9352836d8fe
 package linux 0.1.45 sha256:8383083e7491af5eabfc69d6243eb9497f4ae000bc5a5f5b5ecef923b02e3c42 registry foundation
 package pixels 0.1.2 sha256:b286c9dca93ebf15ab8a9b2d83750b9096a4d03f965a6448ab6ddeec49d89af0 registry foundation
 package reals 0.1.1 sha256:c799a05e53ee0c1b6caf7c4649a785cc136742355e4d8355a907bf138cb38729 registry foundation
-package sinty.core 1.0.0 sha256:67e56969683e3c0598040a26e9f66a2afb41fcf08e9ee82e64604ca5a6bcb270 path core
+package sinty.core 1.0.0 sha256:67e56969683e3c0598040a26e9f66a2afb41fcf08e9ee82e64604ca5a6bcb270 path ../core
 package sintysystem 0.1.1 sha256:8e3089cc9851c78f1997055a5a16045696f72e65a084a0bb5240ecf96ee6eaa1 registry foundation
 package sysfiles 0.1.4 sha256:42a8ae093b0347f722a16675e0971a493ee6a2648b5ace4b9e16516883fa171a registry foundation
 package tar 0.1.0 sha256:c872ccf30ca9d97bfb3c3e2fddca6be032ced1812220767a8cc76edf8f419ff7 registry foundation
