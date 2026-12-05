@@ -1,0 +1,14 @@
+format foundation.lock/v1
+root sinty.v4l2proxy 1.0.0
+target linux
+package gofiles 0.1.3 sha256:ef3fd058f1b6b1bb710e8caf260c857ff53e68900a666602bbdf1e2a6214d483 registry foundation
+package linux 0.2.5 sha256:7e45faf2944572403cdc25b30d1cbe1652eb569790fe2898a12d2863f1a2205d registry foundation
+package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
+package v4l2 0.1.5 sha256:1421d30e833b6466590bb08ba305f789f8638cd6b5f272c7a78c59eb2a4f676e registry foundation
+edge gofiles linux
+edge gofiles texts
+edge linux texts
+edge sinty.v4l2proxy v4l2
+edge v4l2 gofiles
+edge v4l2 linux
+edge v4l2 texts

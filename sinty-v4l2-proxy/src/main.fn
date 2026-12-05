@@ -1,0 +1,7 @@
+package sinty.v4l2proxy
+
+import v4l2
+
+fn main(arguments [String]) i32 {
+    v4l2.ServeHelper()
+}
