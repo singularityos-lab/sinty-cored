@@ -43,7 +43,9 @@ fn description() String {
         "signal><signal name=\"Approach\"><arg name=\"screen\" type=\"s\"" +
         "></arg><arg name=\"side\" type=\"s\"></arg><arg name=\"position" +
         "\" type=\"d\"></arg><arg name=\"progress\" type=\"d\"></arg></si" +
-        "gnal><property name=\"Screens\" type=\"a(ssb)\" access=\"read\">" +
+        "gnal><signal name=\"RemotePointer\"><arg name=\"screen\" type=\"s\"></arg><arg name=\"name\" type=\"s\"></arg><arg name=\"x\" type=\"d\"></arg><arg name=\"y\" type=\"d\"></arg></signal>" +
+        "<signal name=\"RemotePointerGone\"><arg name=\"screen\" type=\"s\"></arg></signal>" +
+        "<property name=\"Screens\" type=\"a(ssb)\" access=\"read\">" +
         "<annotation name=\"org.freedesktop.DBus.Property.EmitsChangedSig" +
         "nal\" value=\"true\"></annotation></property><property name=\"Pa" +
         "iring\" type=\"b\" access=\"read\"><annotation name=\"org.freede" +

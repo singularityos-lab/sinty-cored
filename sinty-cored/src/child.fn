@@ -563,6 +563,7 @@ fn runSession(
         dragging = false
         leaving = 0
         shareTokens = collections.NewQueue<u64>()
+        pointedAt = 0
     }
     if inputOnly {
         shown.startCarrying(place)
@@ -617,6 +618,7 @@ struct showing {
     dragging bool
     leaving u64
     shareTokens own collections.Queue<u64>
+    pointedAt i64
 
     fn startCarrying(&self, place sessionPlace) void {
         const where = receivedPlace(place.owner)
@@ -936,7 +938,10 @@ struct showing {
                 }
                 continue
             }
-            const events = replace input.Events with collections.NewQueue<core.InputEvent>()
+            var events = replace input.Events with collections.NewQueue<core.InputEvent>()
+            if self.inputOnly {
+                self.point(&events)
+            }
             if events.Len() > 0 {
                 core.ApplyInput(&self.desktop, $events)
             }
@@ -949,6 +954,40 @@ struct showing {
             }
         }
         true
+    }
+
+    // Tells where the other side's pointer is, at most once a frame.
+    fn point(&self, &events collections.Queue<core.InputEvent>) void {
+        var last Option<core.InputEvent> = .None
+        var count = events.Len()
+        while count > 0 {
+            count -= 1
+            match events.Dequeue() {
+                Some(event): {
+                    match event.Kind {
+                        Motion: {
+                            last = .Some(event)
+                        }
+                        Button: {}
+                        Wheel: {}
+                        Key: {}
+                        Approach: {}
+                    }
+                    events.Enqueue(event)
+                }
+                None: {}
+            }
+        }
+        const moved = match last {
+            Some(event): event
+            None: {
+                return
+            }
+        }
+        const now = nowMicroseconds()
+        if now - self.pointedAt < 16000 return
+        self.pointedAt = now
+        say("pointer " + texts.FormatUnsigned(u64.From(moved.X), 10) + " " + texts.FormatUnsigned(u64.From(moved.Y), 10))
     }
 
     // Acts on what the other side's clipboard and drags asked for.

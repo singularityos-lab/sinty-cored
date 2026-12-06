@@ -2,6 +2,7 @@ package sinty.cored
 
 import busservice
 import linux
+import reals
 import sinty.core
 import std.text
 import texts
@@ -262,6 +263,15 @@ methods Daemon {
             self.announce("Approach", shape)
             return
         }
+        if word == "pointer" && fields.Len() == 3 {
+            var shape = busservice.NewShape("ssdd")
+            shape.Text(running.screen)
+            shape.Text(running.screenName)
+            shape.Real(reals.OfUnsigned(numberIn(fields.At(1))) / 65535.0)
+            shape.Real(reals.OfUnsigned(numberIn(fields.At(2))) / 65535.0)
+            self.announce("RemotePointer", shape)
+            return
+        }
         if word == "encoder" && fields.Len() == 2 {
             running.encoder = core.UnhexText(fields.At(1))
             match setEncoder(&self.bus, running.encoder) {
@@ -320,6 +330,11 @@ methods Daemon {
             return
         }
         if running.screen == "" return
+        if running.inputOnly {
+            var gone = busservice.NewShape("s")
+            gone.Text(running.screen)
+            self.announce("RemotePointerGone", gone)
+        }
         if self.sessionCount() == 0 || !self.anyShowing() {
             self.stopDirect()
             match setStreaming(&self.bus, false) {
