@@ -19,6 +19,7 @@ fn edgeKindNumber(kind EdgeKind) u64 {
         WindowEntered: 9
         WindowLeft: 10
         WindowDropped: 11
+        Nearing: 12
     }
 }
 
@@ -256,6 +257,7 @@ struct edgeBench {
     windows own collections.Queue<own WaylandWindow>
     events own collections.Queue<EdgeEvent>
     touched bool
+    pushes u32
 
     fn Pump(&self, milliseconds u64) void {
         var windows = replace self.windows with collections.NewQueue<own WaylandWindow>()
@@ -266,6 +268,9 @@ struct edgeBench {
             match taken.Dequeue() {
                 Some(event): {
                     const number = edgeKindNumber(event.Kind)
+                    if number == 7 && event.Progress > 0.0 {
+                        self.pushes += 1
+                    }
                     if number != 7 && number != 2 {
                         self.events.Enqueue($event)
                     }
@@ -397,6 +402,7 @@ test "edge events and a window carried to the edge" {
         windows = collections.NewQueue<own WaylandWindow>()
         events = collections.NewQueue<EdgeEvent>()
         touched = false
+        pushes = 0
     }
     var outputs = bench.share.Outputs()
     expect(outputs.Len() == 1)
@@ -464,6 +470,78 @@ test "edge events and a window carried to the edge" {
     bench.desktop.Button(272, false)
     bench.desktop.Key(125, false)
     bench.Quiet()
+    bench.share.Close()
+    bench.desktop.Close()
+    compositor.Stop()
+}
+
+test "a resisting edge tells how near the pointer comes" {
+    const started = startCompositor()
+    var compositor = match started {
+        Some(found): found
+        None: {
+            return
+        }
+    }
+    const share = OpenShare(compositor.Socket) else reason {
+        panic(reason)
+    }
+    const desktop = ConnectDesktop(compositor.Socket) else reason {
+        panic(reason)
+    }
+    var bench = own edgeBench {
+        share = share
+        desktop = desktop
+        windows = collections.NewQueue<own WaylandWindow>()
+        events = collections.NewQueue<EdgeEvent>()
+        touched = false
+        pushes = 0
+    }
+    var outputs = bench.share.Outputs()
+    const output = match outputs.Dequeue() {
+        Some(found): found
+        None: panic("no output")
+    }
+    const w = u32Of(u64From(output.W))
+    const h = u32Of(u64From(output.H))
+    const edge = bench.share.Edge(output.Name, .Right, 0, output.H)
+    bench.share.SetResistance(edge, 300)
+    bench.desktop.StartInput("us") else reason {
+        panic(reason)
+    }
+    bench.desktop.MoveTo(w - 120, h / 2, w, h)
+    const first = bench.Next(12)
+    expect(first.Progress > 0.2 && first.Progress < 0.3)
+    bench.Push(20.0, 9)
+    var nearest = first.Progress
+    bench.Pump(100)
+    while bench.events.Len() > 0 {
+        match bench.events.Dequeue() {
+            Some(event): {
+                const kind = edgeKindNumber(event.Kind)
+                if kind == 12 && event.Progress > nearest {
+                    nearest = event.Progress
+                }
+            }
+            None: {}
+        }
+    }
+    expect(nearest > 0.95)
+    expect(bench.pushes > 0)
+    bench.desktop.MoveTo(w / 2, h / 2, w, h)
+    bench.Pump(100)
+    var gone = false
+    while bench.events.Len() > 0 {
+        match bench.events.Dequeue() {
+            Some(event): {
+                if edgeKindNumber(event.Kind) == 12 && event.Progress == 0.0 {
+                    gone = true
+                }
+            }
+            None: {}
+        }
+    }
+    expect(gone)
     bench.share.Close()
     bench.desktop.Close()
     compositor.Stop()

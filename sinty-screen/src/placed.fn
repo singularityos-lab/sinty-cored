@@ -83,6 +83,7 @@ struct placed {
     armed bool
     lastCross u64
     pressing bool
+    nearness f64
     reportedProgress f64
     sentClip i64
     link own core.PasteLink

@@ -80,6 +80,12 @@ methods edges {
                 device.pressing = event.Progress > 0.0
                 self.approach(&device, event.Y, event.Progress)
             }
+            Nearing: {
+                device.nearness = event.Progress
+                if !device.pressing && device.live() {
+                    self.emitPressing(&device, event.Y, nearLevel() * event.Progress)
+                }
+            }
             Entered: self.entered(&device, event)
             Motion: self.moved(&device, event)
             Button: {
@@ -115,6 +121,7 @@ methods edges {
         }
         device.armed = false
         device.pressing = false
+        device.nearness = 0.0
         device.lastCross = nowMilliseconds()
         device.ptr.W = reals.Of(device.w)
         device.ptr.H = reals.Of(device.h)

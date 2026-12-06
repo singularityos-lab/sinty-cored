@@ -52,6 +52,8 @@ enum EdgeKind {
     Left
     // The pointer pushes against the edge, `Progress` of the way.
     Pressing
+    // The pointer comes near a resisting edge, `Progress` close.
+    Nearing
     // A button was pushed somewhere, seen by a probe.
     ProbePushed
     // A window being moved reached the edge.
@@ -353,6 +355,14 @@ struct WaylandShare {
         }
         if opcode == 9 {
             self.events.Enqueue(edgeEventOf(edge, .WindowDropped))
+            return
+        }
+        if opcode == 10 {
+            var found = edgeEventOf(edge, .Nearing)
+            found.X = args.Fixed()
+            found.Y = args.Fixed()
+            found.Progress = args.Fixed()
+            self.keep($found, args.Short)
         }
     }
 
@@ -705,10 +715,10 @@ fn OpenShare(socket String) Result<own WaylandShare, String> {
         return .Err(WaylandNoShare())
     }
     var version = link.version(iface)
-    if version > 4 {
-        version = 4
+    if version > 5 {
+        version = 5
     }
-    const manager = link.bind(iface, 4)
+    const manager = link.bind(iface, version)
     if version >= 4 {
         discard link.bind("wl_seat", 1)
     }

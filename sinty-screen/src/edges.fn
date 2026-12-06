@@ -282,6 +282,7 @@ struct edges {
             armed = false
             lastCross = 0
             pressing = false
+            nearness = 0.0
             reportedProgress = 0.0
             sentClip = -1
             link = core.NewPasteLink("", core.NoCarryOwner())
@@ -349,7 +350,8 @@ struct edges {
         }
         device.reportedProgress = progress
         if device.live() {
-            self.emitPressing(&device, fraction, progress)
+            const level = localLevel(device.nearness, progress)
+            self.emitPressing(&device, fraction, level)
         }
         const value = match i32.From(reals.Whole(progress * 1000.0)) {
             Ok(found): found
@@ -461,6 +463,19 @@ struct edges {
             Err(reason): note(device.id + ": drag: " + reason)
         }
     }
+}
+
+// Returns how much of the bubble the approach alone grows.
+fn nearLevel() f64 {
+    0.4
+}
+
+// Returns how full the bubble on this screen is, from how near the pointer
+// came and how far it pushed.
+fn localLevel(nearness f64, progress f64) f64 {
+    if progress >= 1.0 return 1.0
+    if progress > 0.0 return nearLevel() + (1.0 - nearLevel()) * progress
+    nearLevel() * nearness
 }
 
 fn serveEdges(name String, layout String) i32 {
