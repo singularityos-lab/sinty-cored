@@ -258,6 +258,8 @@ struct edgeBench {
     events own collections.Queue<EdgeEvent>
     touched bool
     pushes u32
+    nearest f64
+    keepNearing bool
 
     fn Pump(&self, milliseconds u64) void {
         var windows = replace self.windows with collections.NewQueue<own WaylandWindow>()
@@ -271,7 +273,11 @@ struct edgeBench {
                     if number == 7 && event.Progress > 0.0 {
                         self.pushes += 1
                     }
-                    if number != 7 && number != 2 {
+                    if number == 12 && event.Progress > self.nearest {
+                        self.nearest = event.Progress
+                    }
+                    const hidden = number == 12 && !self.keepNearing
+                    if number != 7 && number != 2 && !hidden {
                         self.events.Enqueue($event)
                     }
                 }
@@ -403,6 +409,8 @@ test "edge events and a window carried to the edge" {
         events = collections.NewQueue<EdgeEvent>()
         touched = false
         pushes = 0
+        nearest = 0.0
+        keepNearing = false
     }
     var outputs = bench.share.Outputs()
     expect(outputs.Len() == 1)
@@ -449,9 +457,13 @@ test "edge events and a window carried to the edge" {
     bench.desktop.MoveTo(gx, gy, w, h)
     bench.desktop.Key(125, true)
     bench.desktop.Button(272, true)
+    bench.pushes = 0
+    bench.nearest = 0.0
     bench.Push(25.0, w / 25 + 10)
     const entered = bench.Next(9)
     expect(entered.AppID == "dev.sinty.DragTest")
+    expect(bench.pushes > 0)
+    expect(bench.nearest > 0.95)
     expect(i64.From(entered.PID) == i64.From(linux.Process()))
     bench.Push(0.0 - 30.0, 3)
     discard bench.Next(10)
@@ -496,6 +508,8 @@ test "a resisting edge tells how near the pointer comes" {
         events = collections.NewQueue<EdgeEvent>()
         touched = false
         pushes = 0
+        nearest = 0.0
+        keepNearing = false
     }
     var outputs = bench.share.Outputs()
     const output = match outputs.Dequeue() {
@@ -505,6 +519,7 @@ test "a resisting edge tells how near the pointer comes" {
     const w = u32Of(u64From(output.W))
     const h = u32Of(u64From(output.H))
     const edge = bench.share.Edge(output.Name, .Right, 0, output.H)
+    bench.keepNearing = true
     bench.share.SetResistance(edge, 300)
     bench.desktop.StartInput("us") else reason {
         panic(reason)

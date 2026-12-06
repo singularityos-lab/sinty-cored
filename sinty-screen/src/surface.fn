@@ -20,6 +20,10 @@ contract surface extends core.ScreenDisplay {
     fn Gone(self) bool
     // Takes note that a frame of a size is shown.
     fn Shown(&self, width u64, height u64) void
+    // Takes the size the surface got since the last call, if it changed.
+    fn TakeResized(&self) Option<core.Rect>
+    // Does what a cast window asked of the window showing it.
+    fn Asked(&self, kind u64, value u32) void
     // Shows the code to type on the Core.
     fn ShowCode(&self, &terminal core.Terminal, code String) void
     // Says that pairing did not finish.
@@ -43,6 +47,12 @@ struct framebuffer implements surface {
     display own core.Display
     pointer own core.Pointer
     devices own collections.Queue<own core.InputDevice>
+
+    fn TakeResized(&self) Option<core.Rect> {
+        .None
+    }
+
+    fn Asked(&self, kind u64, value u32) void {}
 
     fn Clear(&self) void {
         self.display.Clear()
@@ -187,6 +197,24 @@ struct framebuffer implements surface {
 struct window implements surface {
     shown own core.WaylandWindow
     failed bool
+
+    fn TakeResized(&self) Option<core.Rect> {
+        self.shown.TakeResized()
+    }
+
+    fn Asked(&self, kind u64, value u32) void {
+        if kind == core.StreamWindowFrame() {
+            self.shown.SetDecorated(value != 0)
+            return
+        }
+        if kind == core.StreamWindowMove() {
+            self.shown.BeginMove()
+            return
+        }
+        if kind == core.StreamWindowResize() {
+            self.shown.BeginResize(value)
+        }
+    }
 
     fn Clear(&self) void {
         self.shown.Clear()

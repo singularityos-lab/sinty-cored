@@ -33,6 +33,14 @@ struct Rect {
     H i64
 }
 
+// Something the cast window asked of the window that shows it.
+struct WindowAsk {
+    // Holds the stream kind that carries it.
+    Kind u64
+    // Holds whether the compositor draws the frame, or the resize edges.
+    Value u32
+}
+
 struct toplevelHandle {
     id u32
     identifier String
@@ -66,6 +74,11 @@ struct WaylandCast implements StreamSink {
     attempt u64
     deadline u64
     captured Option<own WaylandCaptured>
+    version u32
+    decorated i64
+    told i64
+    moveAsked bool
+    resizeEdges u32
 
     // Returns the descriptor to watch for what the compositor sends.
     fn Descriptor(self) i32 {
@@ -155,7 +168,55 @@ struct WaylandCast implements StreamSink {
         }
         if opcode == 2 {
             self.closed = true
+            return
         }
+        if opcode == 3 {
+            const server = args.U32()
+            if args.Short return
+            self.decorated = 0
+            if server != 0 {
+                self.decorated = 1
+            }
+            return
+        }
+        if opcode == 4 {
+            self.moveAsked = true
+            return
+        }
+        if opcode == 5 {
+            const edges = args.U32()
+            if args.Short return
+            self.resizeEdges = edges
+        }
+    }
+
+    // Asks the compositor to give the window this size; zero gives it back
+    // the size it had. Nothing happens on compositors without the request.
+    fn SetSize(&self, width u64, height u64) void {
+        if self.version < 5 || self.closed return
+        var asked = wayland.NewRequest(self.window, 5)
+        asked.I32(i32Of(width))
+        asked.I32(i32Of(height))
+        self.link.send(&asked)
+    }
+
+    // Takes what the window asked of the place that shows it since the last
+    // call: a change of who draws its frame, a move, a resize.
+    fn TakeAsks(&self) own collections.Queue<WindowAsk> {
+        var asks = collections.NewQueue<WindowAsk>()
+        if self.decorated >= 0 && self.decorated != self.told {
+            self.told = self.decorated
+            asks.Enqueue(WindowAsk { Kind = StreamWindowFrame() Value = u32Of(u64From(self.decorated)) })
+        }
+        if self.moveAsked {
+            self.moveAsked = false
+            asks.Enqueue(WindowAsk { Kind = StreamWindowMove() Value = 0 })
+        }
+        if self.resizeEdges != 0 {
+            asks.Enqueue(WindowAsk { Kind = StreamWindowResize() Value = self.resizeEdges })
+            self.resizeEdges = 0
+        }
+        asks
     }
 
     fn sessionEvent(&self, opcode u16, &args wayland.Args) void {
@@ -464,10 +525,14 @@ fn OpenCast(socket String, appId String, pid i64) Result<own WaylandCast, String
         return .Err(reason)
     }
     var link = dialed
-    if link.version("zsingularity_input_share_manager_v1") < 3 {
+    var version = link.version("zsingularity_input_share_manager_v1")
+    if version < 3 {
         return .Err(WaylandNoShare())
     }
-    const manager = link.bind("zsingularity_input_share_manager_v1", 3)
+    if version > 5 {
+        version = 5
+    }
+    const manager = link.bind("zsingularity_input_share_manager_v1", version)
     const shm = link.bind("wl_shm", 1)
     const list = link.bind("ext_foreign_toplevel_list_v1", 1)
     const sources = link.bind("ext_foreign_toplevel_image_capture_source_manager_v1", 1)
@@ -504,6 +569,11 @@ fn OpenCast(socket String, appId String, pid i64) Result<own WaylandCast, String
         attempt = 0
         deadline = 0
         captured = .None
+        version = version
+        decorated = -1
+        told = -1
+        moveAsked = false
+        resizeEdges = 0
     }
     var round = 0
     while round < 2 {

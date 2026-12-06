@@ -71,6 +71,57 @@ fn StreamDragBack() u64 {
     13
 }
 
+// Returns the kind of a message with the size of the window showing a
+// cast, which the cast window takes.
+fn StreamWindowSize() u64 {
+    14
+}
+
+// Returns the kind of a message that says whether the compositor draws the
+// frame of the cast window.
+fn StreamWindowFrame() u64 {
+    15
+}
+
+// Returns the kind of a message that says the cast window asked to move.
+fn StreamWindowMove() u64 {
+    16
+}
+
+// Returns the kind of a message that says the cast window asked to be
+// resized from some edges.
+fn StreamWindowResize() u64 {
+    17
+}
+
+// Tells whether a kind asks the window showing a cast to change.
+fn StreamWindowAsks(kind u64) bool {
+    kind >= StreamWindowFrame() && kind <= StreamWindowResize()
+}
+
+// Writes one small number, as the frame and resize messages carry.
+fn FlagMessage(value u32) own bytes.Bytes {
+    const made = bytes.NewBuilder(2) else {
+        return bytes.FromText("")
+    }
+    var out = made
+    // Two bytes always fit a builder made for two.
+    discard putBig16(&out, u64.From(value & 65535))
+    const finished = out.Finish() else {
+        return bytes.FromText("")
+    }
+    finished
+}
+
+// Reads the number of a frame or resize message, zero when there is none.
+fn FlagOf(data bytes.Bytes) u32 {
+    if lengthOf(data) != 2 return 0
+    const value = u32.From(big16At(data, 0)) else {
+        return 0
+    }
+    value
+}
+
 // Tells whether a kind is carried through to whoever handles the
 // clipboard, files and drags.
 fn StreamCarried(kind u64) bool {
@@ -389,6 +440,11 @@ struct StreamSender {
         }
         if StreamCarried(kind) {
             out.Carried = true
+            out.Kind = kind
+            out.Data = copiedBytes(data)
+            return .Ok(out)
+        }
+        if kind == StreamWindowSize() {
             out.Kind = kind
             out.Data = copiedBytes(data)
             return .Ok(out)

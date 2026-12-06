@@ -40,6 +40,7 @@ struct screen {
     socket i32
     session Option<own core.Session>
     deadline u64
+    size Option<core.Rect>
 
     // Waits for a descriptor, taking input and signals meanwhile; a
     // deadline of zero waits as long as it takes.
@@ -84,6 +85,13 @@ struct screen {
             }
             var events = shown.Woke(self.poller, ready.Token)
             self.sendInput($events)
+            match shown.TakeResized() {
+                Some(size): {
+                    self.size = .Some(size)
+                    self.sendSize()
+                }
+                None: {}
+            }
         }
         .TimedOut
     }
@@ -105,6 +113,24 @@ struct screen {
             return
         }
         self.seal(core.StreamInput(), data)
+    }
+
+    // Tells the Core the size of the window, once there is a session to
+    // tell it on; a cast window takes it.
+    fn sendSize(&self) void {
+        const taken = replace self.session with .None
+        const session = match taken {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        self.session = .Some(session)
+        const owed = replace self.size with .None
+        match owed {
+            Some(size): self.seal(core.StreamWindowSize(), core.SizeMessage(size.W, size.H))
+            None: {}
+        }
     }
 
     fn seal(&self, kind u64, data bytes.Bytes) void {
@@ -447,12 +473,17 @@ struct screen {
         &reader core.WireReader,
         &viewer core.ScreenView
     ) Result<void, String> {
+        self.sendSize()
         while true {
             const sealed = self.next(&shown, &reader) else reason {
                 return .Err(reason)
             }
             const message = self.opened(sealed) else reason {
                 return .Err(reason)
+            }
+            if core.StreamWindowAsks(message.Kind) {
+                shown.Asked(message.Kind, core.FlagOf(message.Payload))
+                continue
             }
             const step = shown.Received(
                 &viewer,
@@ -537,5 +568,6 @@ fn newScreen(
         socket = -1
         session = .None
         deadline = 0
+        size = .None
     })
 }

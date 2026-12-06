@@ -299,6 +299,36 @@ fn castFails(socket String, app String, pid i64) String {
     }
 }
 
+fn takeAsk(&bench castBench, kind u64) Option<u32> {
+    var found Option<u32> = .None
+    var asks = bench.cast.TakeAsks()
+    while asks.Len() > 0 {
+        match asks.Dequeue() {
+            Some(ask): {
+                if ask.Kind == kind {
+                    found = .Some(ask.Value)
+                }
+            }
+            None: {}
+        }
+    }
+    found
+}
+
+fn resizedTo(&bench castBench, width i64, height i64) bool {
+    const until = nowMilliseconds() + 3000
+    while nowMilliseconds() < until {
+        discard bench.Pump(50, false)
+        match bench.target.TakeResized() {
+            Some(size): {
+                if size.W == width && size.H == height return true
+            }
+            None: {}
+        }
+    }
+    false
+}
+
 test "one window is cast: its pixels, its input and its end" {
     const started = startCompositor()
     var compositor = match started {
@@ -372,6 +402,46 @@ test "one window is cast: its pixels, its input and its end" {
             None: {}
         }
     }
+    match takeAsk(&bench, StreamWindowFrame()) {
+        Some(server): expect(server == 1)
+        None: panic("the cast never said who draws the frame")
+    }
+    bench.cast.SetSize(400, 240)
+    expect(resizedTo(&bench, 400, 240))
+    discard bench.Pump(200, false)
+    var seen = bench.Capture(false)
+    match seen.TakeFrame() {
+        Some(frame): expect(frame.Width == 400 && frame.Height == 240)
+        None: panic("no frame at the new size")
+    }
+    const grown = bench.cast.Geometry()
+    expect(grown.W == 400 && grown.H == 240)
+    bench.cast.SetSize(0, 0)
+    expect(resizedTo(&bench, 320, 180))
+    bench.heard = collections.NewQueue<InputEvent>()
+    bench.cast.Button(272, true)
+    expect(bench.Wait(2).Value == 1)
+    bench.target.BeginMove()
+    discard bench.Pump(300, false)
+    match takeAsk(&bench, StreamWindowMove()) {
+        Some(none): {}
+        None: panic("the move was not passed on")
+    }
+    expect(bench.Wait(2).Value == 0)
+    bench.cast.Button(272, false)
+    discard bench.Pump(200, false)
+    bench.heard = collections.NewQueue<InputEvent>()
+    bench.cast.Button(272, true)
+    expect(bench.Wait(2).Value == 1)
+    bench.target.BeginResize(8)
+    discard bench.Pump(300, false)
+    match takeAsk(&bench, StreamWindowResize()) {
+        Some(edges): expect(edges == 8)
+        None: panic("the resize was not passed on")
+    }
+    expect(bench.Wait(2).Value == 0)
+    bench.cast.Button(272, false)
+    discard bench.Pump(200, false)
     bench.target.Close()
     const until = nowMilliseconds() + 5000
     var gone = false

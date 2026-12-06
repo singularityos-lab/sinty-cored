@@ -475,6 +475,13 @@ methods castServer {
                         return castFailed(reason)
                     }
                 }
+                var asks = self.cast.TakeAsks()
+                while asks.Len() > 0 {
+                    match asks.Dequeue() {
+                        Some(ask): link.Send(ask.Kind, core.FlagMessage(ask.Value))
+                        None: {}
+                    }
+                }
                 match self.frameOut(&sender, &link, &capturing) {
                     Ok: {}
                     Err(reason): {
@@ -566,6 +573,13 @@ methods castServer {
             }
             var input = taken
             if input.Carried continue
+            if input.Kind == core.StreamWindowSize() {
+                match core.ParseSize(input.Data) {
+                    Some(size): self.cast.SetSize(size.Width, size.Height)
+                    None: {}
+                }
+                continue
+            }
             const events = replace input.Events with collections.NewQueue<core.InputEvent>()
             if events.Len() > 0 {
                 core.ApplyInput(&self.cast, $events)
@@ -614,6 +628,12 @@ struct castLink {
 // A surface that shows nothing, for the opening of a session before the
 // window is there.
 struct blank implements surface {
+    fn TakeResized(&self) Option<core.Rect> {
+        .None
+    }
+
+    fn Asked(&self, kind u64, value u32) void {}
+
     fn Clear(&self) void {}
 
     fn Text(&self, line String, cx i64, cy i64, scale i64, color u32) void {}

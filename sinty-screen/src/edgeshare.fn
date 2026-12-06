@@ -151,6 +151,8 @@ methods edges {
     }
 
     fn windowEntered(&self, &device placed, event core.EdgeEvent) void {
+        device.pressing = false
+        device.nearness = 0.0
         var writer = gojson.NewWriter()
         writer.Open()
         writer.Key("app_id")

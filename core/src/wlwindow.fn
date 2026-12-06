@@ -53,6 +53,10 @@ struct WaylandWindow implements ScreenDisplay {
     wheelHorizontal f64
     closed bool
     input own collections.Queue<InputEvent>
+    decoration u32
+    pressSerial u32
+    pressButton u32
+    resized bool
 
     // Returns the descriptor to watch for what the compositor sends.
     fn Descriptor(self) i32 {
@@ -110,6 +114,63 @@ struct WaylandWindow implements ScreenDisplay {
         self.frameHeight = height
         self.canvas.Draw(data, width, height)
         self.present()
+    }
+
+    // Takes whether the compositor gave the window another size since the
+    // last call, and the size it has now.
+    fn TakeResized(&self) Option<Rect> {
+        if !self.resized return .None
+        self.resized = false
+        .Some(Rect { X = 0 Y = 0 W = self.canvas.W H = self.canvas.H })
+    }
+
+    // Lets the compositor draw the title bar and border, or leaves them to
+    // the picture shown, as when it shows a window that draws its own.
+    fn SetDecorated(&self, server bool) void {
+        if self.decoration == 0 return
+        var value u32 = 1
+        if server {
+            value = 2
+        }
+        var mode = wayland.NewRequest(self.decoration, 1)
+        mode.U32(value)
+        self.link.send(&mode)
+    }
+
+    // Starts moving the window with the pointer, as after a press on a
+    // title bar the picture shows.
+    fn BeginMove(&self) void {
+        if self.seat == 0 || self.pressSerial == 0 return
+        var moving = wayland.NewRequest(self.toplevel, 5)
+        moving.U32(self.seat)
+        moving.U32(self.pressSerial)
+        self.link.send(&moving)
+        self.letGo()
+    }
+
+    // The compositor keeps the release of the button that starts a move or
+    // a resize, so the window lets it go on its own.
+    fn letGo(&self) void {
+        self.input.Enqueue(InputEvent {
+            Kind = .Button
+            Code = self.pressButton
+            Value = 0
+            X = 0
+            Y = 0
+        })
+        self.pressSerial = 0
+    }
+
+    // Starts resizing the window from some edges, as xdg_toplevel numbers
+    // them.
+    fn BeginResize(&self, edges u32) void {
+        if self.seat == 0 || self.pressSerial == 0 return
+        var resizing = wayland.NewRequest(self.toplevel, 6)
+        resizing.U32(self.seat)
+        resizing.U32(self.pressSerial)
+        resizing.U32(edges)
+        self.link.send(&resizing)
+        self.letGo()
     }
 
     // Closes the window.
@@ -191,6 +252,7 @@ struct WaylandWindow implements ScreenDisplay {
             match NewCanvas(width, height) {
                 Ok(made): {
                     self.canvas = made
+                    self.resized = true
                     if self.hasFrame {
                         const frameWidth = self.frameWidth
                         const frameHeight = self.frameHeight
@@ -447,11 +509,15 @@ struct WaylandWindow implements ScreenDisplay {
             return
         }
         if event.Opcode == 3 {
-            discard args.U32()
+            const serial = args.U32()
             discard args.U32()
             const button = args.U32()
             const state = args.I32()
             if args.Short return
+            if state == 1 {
+                self.pressSerial = serial
+                self.pressButton = button
+            }
             self.input.Enqueue(InputEvent {
                 Kind = .Button
                 Code = button
@@ -628,8 +694,9 @@ fn OpenWindow(
     least.I32(320)
     least.I32(180)
     link.send(&least)
+    var decoration u32 = 0
     if decorations != 0 {
-        const decoration = link.NewId()
+        decoration = link.NewId()
         var asked = wayland.NewRequest(decorations, 1)
         asked.U32(decoration)
         asked.U32(toplevel)
@@ -667,6 +734,10 @@ fn OpenWindow(
         wheelHorizontal = 0.0
         closed = false
         input = collections.NewQueue<InputEvent>()
+        decoration = decoration
+        pressSerial = 0
+        pressButton = 0
+        resized = false
     }
     const answered = window.link.roundtrip() else reason {
         return .Err(reason)
