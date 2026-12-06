@@ -127,7 +127,7 @@ methods Daemon {
     // Hands a web request to a helper: a browser's page and code, or a
     // renderer's stream; tells it nothing is shown otherwise.
     fn startBrowser(&self, descriptor i32, head String) void {
-        if self.browserCode == "" && self.rendererToken == "" {
+        if self.browserCode == "" && self.rendererHost == "" {
             // A browser that left needs no answer.
             discard linux.WriteAll(descriptor, NotShowingResponse())
             linux.CloseDescriptor(descriptor)

@@ -14,7 +14,7 @@ dependency reals ^0.1.1 registry foundation
 dependency tar ^0.1.0 registry foundation
 dependency pixels ^0.1.2 registry foundation
 dependency linux ^0.2.5 registry foundation
-dependency sintysystem ^0.2.2 registry foundation
+dependency sintysystem ^0.3.0 registry foundation
 dependency texts ^0.1.10 registry foundation
 dependency wpactl ^0.1.2 registry foundation
 dependency wayland ^0.1.3 registry foundation

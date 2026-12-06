@@ -115,7 +115,7 @@ fn runPeer() i32 {
         )
     }
     const kind = fields.At(0)
-    if kind != "session" && kind != "browser" return 1
+    if kind != "session" && kind != "browser" && kind != "cast" return 1
     var screens = core.NoCoreScreens()
     var codecs = texts.NewList()
     var stream = streamGrant { token = "" host = "" }
@@ -148,6 +148,9 @@ fn runPeer() i32 {
     }
     if fields.At(0) == "browser" {
         return runBrowser(&given, fields.At(1), fields.At(2), place, stream)
+    }
+    if fields.At(0) == "cast" {
+        return runCast(&given, core.UnhexText(fields.At(1)), place)
     }
     runSession(&given, fields.At(1), fields.At(2), place, $screens)
 }

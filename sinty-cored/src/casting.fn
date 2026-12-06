@@ -1,0 +1,813 @@
+package sinty.cored
+
+import cast
+import crypto
+import linux
+import mdns
+import sinty.core
+import sintysystem
+import std.bytes
+import std.text
+import texts
+
+// Tokens the Cast helper watches its descriptors under, next to
+// `rendererOrders` and `rendererDesktop`.
+fn castChannelToken() u64 {
+    4
+}
+
+fn castMediaToken() u64 {
+    5
+}
+
+// Returns the service Cast devices answer to.
+fn CastService() String {
+    "_googlecast._tcp.local"
+}
+
+// Returns the prefix of the location of a Cast device.
+fn CastPrefix() String {
+    "cast:"
+}
+
+// Tells whether a renderer location names a Cast device.
+fn IsCastLocation(location String) bool {
+    text.StartsWith(location, CastPrefix())
+}
+
+// Holds how long a Cast device has for each step of starting a session,
+// how often a heartbeat goes, how often the clocks are reported, and how
+// long the stream waits before it tells the device of frames it lost.
+fn castStepTime() u64 {
+    10000
+}
+
+fn castHeartbeat() u64 {
+    5000
+}
+
+fn castReportEvery() u64 {
+    250
+}
+
+fn castKickAfter() u64 {
+    300
+}
+
+// Holds how many frames go unacknowledged before capture pauses, below
+// the 120 a receiver accepts.
+fn castMostInFlight() i32 {
+    90
+}
+
+// Holds the bit rate offered and how long the device holds a frame
+// before it shows it, in milliseconds.
+fn castBitRate() u64 {
+    8000000
+}
+
+fn castDelay() u64 {
+    400
+}
+
+// Returns the location of the Cast device whose reply came from `from`,
+// or nothing when the reply describes no Cast device.
+fn castLocation(reply bytes.Bytes, from String) Option<String> {
+    const found = mdns.ReadInstance(reply, CastService()) else {
+        return .None
+    }
+    if found.Port == 0 return .None
+    .Some(CastPrefix() + joinAddress(hostIn(from), found.Port))
+}
+
+// Returns the name a Cast device shows for itself.
+fn castName(reply bytes.Bytes, from String) String {
+    const found = mdns.ReadInstance(reply, CastService()) else {
+        return hostIn(from)
+    }
+    if found.Get("fn") != "" return found.Get("fn")
+    if found.Get("md") != "" return found.Get("md")
+    hostIn(from)
+}
+
+// Tells whether an Annex B access unit holds an IDR picture.
+fn hasIdr(data bytes.Bytes) bool {
+    const size = byteCount(data)
+    var at u64 = 0
+    while at + 3 < size {
+        if byteIn(data, at) == 0 && byteIn(data, at + 1) == 0 &&
+            byteIn(data, at + 2) == 1 {
+            if (byteIn(data, at + 3) & 31) == 5 return true
+            at += 3
+            continue
+        }
+        at += 1
+    }
+    false
+}
+
+fn byteIn(data bytes.Bytes, at u64) u64 {
+    const value = data.At(at) else {
+        return 0
+    }
+    value
+}
+
+fn isDone(step sintysystem.TlsStep) bool {
+    match step {
+        Done: true
+        WantRead: false
+        WantWrite: false
+    }
+}
+
+fn wantsWrite(step sintysystem.TlsStep) bool {
+    match step {
+        Done: false
+        WantRead: false
+        WantWrite: true
+    }
+}
+
+// The TLS channel to a Cast device and the messages waiting on it.
+struct castLink {
+    descriptor i32
+    tls own sintysystem.TlsClient
+    inbox own cast.Inbox
+    outgoing own bytes.Bytes
+    writing bool
+    closed bool
+
+    // Queues a message from this sender to `destination`.
+    fn Send(&self, destination String, namespace String, payload String) void {
+        const framed = cast.Message("sender-0", destination, namespace, payload)
+        self.outgoing = appended(self.outgoing, framed)
+    }
+
+    // Writes what the channel takes now; false once it failed.
+    fn Flush(&self, poller linux.Poller) bool {
+        while byteCount(self.outgoing) > 0 {
+            const wrote = self.tls.Write(self.outgoing) else reason {
+                note("cast: " + reason)
+                return false
+            }
+            if wrote.Count > 0 {
+                const size = byteCount(self.outgoing)
+                const rest = self.outgoing.Slice(wrote.Count, size) else {
+                    return false
+                }
+                self.outgoing = rest
+            }
+            if wantsWrite(wrote.Step) return self.wantWrites(poller, true)
+            if wrote.Count == 0 return self.wantWrites(poller, false)
+        }
+        self.wantWrites(poller, false)
+    }
+
+    fn wantWrites(&self, poller linux.Poller, on bool) bool {
+        if self.writing == on return true
+        self.writing = on
+        const token = castChannelToken()
+        match poller.WatchWritable(self.descriptor, token, on) {
+            Ok: true
+            Err(error): false
+        }
+    }
+
+    // Reads all the channel holds into the inbox; false once it closed.
+    fn Fill(&self) bool {
+        while true {
+            const read = self.tls.Read(65536) else reason {
+                note("cast: " + reason)
+                return false
+            }
+            if read.Closed {
+                self.closed = true
+                return false
+            }
+            if byteCount(read.Data) == 0 return true
+            self.inbox.Add(read.Data)
+        }
+        true
+    }
+
+    fn Close(&self) void {
+        self.tls.Close()
+        linux.CloseDescriptor(self.descriptor)
+    }
+}
+
+// Opens the TLS channel to the device at `endpoint`.
+fn openCastLink(
+    poller linux.Poller,
+    endpoint String
+) Result<own castLink, String> {
+    const until = nowMilliseconds() + castStepTime()
+    const started = linux.ConnectInternet(endpoint) else error {
+        return .Err(endpoint + ": " + linux.Describe(error))
+    }
+    match connected(poller, started, until) {
+        Ok: {}
+        Err(reason): {
+            linux.CloseDescriptor(started)
+            return .Err(reason)
+        }
+    }
+    const made = sintysystem.NewTlsClient(started) else reason {
+        linux.CloseDescriptor(started)
+        return .Err(reason)
+    }
+    var tls = made
+    match handshaken(poller, started, &tls, until) {
+        Ok: {}
+        Err(reason): {
+            tls.Close()
+            linux.CloseDescriptor(started)
+            return .Err(reason)
+        }
+    }
+    .Ok(own castLink {
+        descriptor = started
+        tls = tls
+        inbox = cast.NewInbox()
+        outgoing = core.TextBytes("")
+        writing = false
+        closed = false
+    })
+}
+
+fn connected(
+    poller linux.Poller,
+    descriptor i32,
+    until u64
+) Result<void, String> {
+    const token = castChannelToken()
+    match poller.Watch(descriptor, token) {
+        Ok: {}
+        Err(error): {
+            return .Err(linux.Describe(error))
+        }
+    }
+    match poller.WatchWritable(descriptor, token, true) {
+        Ok: {}
+        Err(error): {
+            return .Err(linux.Describe(error))
+        }
+    }
+    const woke = poller.Wait(leftMilliseconds(until)) else error {
+        return .Err(linux.Describe(error))
+    }
+    if woke.TimedOut return .Err("the device did not answer")
+    match linux.ConnectOutcome(descriptor) {
+        Ok: {}
+        Err(error): {
+            return .Err(linux.Describe(error))
+        }
+    }
+    .Ok
+}
+
+fn handshaken(
+    poller linux.Poller,
+    descriptor i32,
+    &tls sintysystem.TlsClient,
+    until u64
+) Result<void, String> {
+    const token = castChannelToken()
+    while true {
+        const step = tls.Handshake() else reason {
+            return .Err(reason)
+        }
+        if isDone(step) {
+            match poller.WatchWritable(descriptor, token, false) {
+                Ok: {}
+                Err(error): {
+                    return .Err(linux.Describe(error))
+                }
+            }
+            return .Ok
+        }
+        match poller.WatchWritable(descriptor, token, wantsWrite(step)) {
+            Ok: {}
+            Err(error): {
+                return .Err(linux.Describe(error))
+            }
+        }
+        const woke = poller.Wait(leftMilliseconds(until)) else error {
+            return .Err(linux.Describe(error))
+        }
+        if woke.TimedOut return .Err("the device did not finish TLS")
+    }
+    .Ok
+}
+
+// Shows the desktop on the Cast device at `location`: launches its
+// mirroring application, offers it an H.264 stream and sends the screen
+// until the daemon stops it or the device ends the session.
+fn runCast(&given orders, location String, place sessionPlace) i32 {
+    // Without non-blocking input the helper would wait on the daemon.
+    discard linux.DoNotWait(0)
+    const cut = texts.Cut(location, CastPrefix())
+    const endpoint = text.Copy(cut.After)
+    const poller = linux.NewPoller() else {
+        return failedRenderer("no poller")
+    }
+    match poller.Watch(0, rendererOrders()) {
+        Ok: {}
+        Err(error): {
+            return failedRenderer(linux.Describe(error))
+        }
+    }
+    const opened = openCastLink(poller, endpoint) else reason {
+        return failedRenderer(reason)
+    }
+    var link = opened
+    var talk = newCastTalk()
+    const code = castSession(poller, &given, &link, &talk, place, endpoint)
+    closeCast(poller, &link, talk.session)
+    code
+}
+
+fn castSession(
+    poller linux.Poller,
+    &given orders,
+    &link castLink,
+    &talk castTalk,
+    place sessionPlace,
+    endpoint String
+) i32 {
+    if !talk.Start(poller, &given, &link) {
+        if talk.failure == "" return 0
+        return failedRenderer(talk.failure)
+    }
+    const stream = own cast.Stream {
+        Ssrc = talk.ssrc
+        Payload = cast.H264Payload()
+        Key = copiedBytes(talk.key)
+        Mask = copiedBytes(talk.mask)
+        Largest = cast.MaxPacket()
+    }
+    const made = cast.NewStreamer($stream) else reason {
+        return failedRenderer(reason)
+    }
+    const bound = linux.BindInternet("0.0.0.0:0") else error {
+        return failedRenderer(linux.Describe(error))
+    }
+    const fed = openFeed(place) else reason {
+        linux.CloseDescriptor(bound)
+        return failedRenderer(reason)
+    }
+    if fed.device != "" {
+        say("encoder " + core.HexOf(fed.device))
+    }
+    var shown = own castStream {
+        streamer = made
+        feed = fed
+        media = bound
+        target = joinAddress(hostIn(endpoint), talk.port)
+        host = hostIn(endpoint)
+        lastBeat = nowMilliseconds()
+        lastReport = 0
+        lastFeedback = 0
+        lastKick = 0
+        lastFrame = 0
+        keyWanted = true
+        said = false
+        ended = false
+    }
+    const code = shown.Run(poller, &given, &link)
+    shown.feed.Close()
+    linux.CloseDescriptor(shown.media)
+    code
+}
+
+fn copiedBytes(data bytes.Bytes) own bytes.Bytes {
+    const copy = data.Copy() else {
+        return core.TextBytes("")
+    }
+    copy
+}
+
+// Stops the mirroring application of `session` and closes the channel.
+fn closeCast(poller linux.Poller, &link castLink, session String) void {
+    if !link.closed {
+        if session != "" {
+            link.Send(
+                cast.PlatformEndpoint(),
+                cast.ReceiverNamespace(),
+                cast.Stop(2, session)
+            )
+        }
+        link.Send(
+            cast.PlatformEndpoint(),
+            cast.ConnectionNamespace(),
+            cast.Close()
+        )
+        // The device ends the session whether or not it hears this.
+        discard link.Flush(poller)
+    }
+    link.Close()
+}
+
+// Starting a mirroring session: the launch of the application, then the
+// OFFER and its ANSWER.
+struct castTalk {
+    session String
+    transport String
+    offered bool
+    port u64
+    failure String
+    stopped bool
+    ssrc u64
+    key own bytes.Bytes
+    mask own bytes.Bytes
+
+    // Launches the mirroring application and offers it the stream; false
+    // when it failed, with `failure` telling why, or was stopped.
+    fn Start(&self, poller linux.Poller, &given orders, &link castLink) bool {
+        const receiver = cast.PlatformEndpoint()
+        link.Send(receiver, cast.ConnectionNamespace(), cast.Connect())
+        link.Send(
+            receiver,
+            cast.ReceiverNamespace(),
+            cast.Launch(1, cast.MirroringApp())
+        )
+        if !link.Flush(poller) {
+            self.failure = "the device left"
+            return false
+        }
+        const until = nowMilliseconds() + castStepTime()
+        while self.port == 0 {
+            if nowMilliseconds() >= until {
+                self.failure = "the device did not start mirroring"
+                return false
+            }
+            const ready = poller.Wait(leftMilliseconds(until)) else {
+                self.failure = "the wait failed"
+                return false
+            }
+            if ready.TimedOut continue
+            if !self.woke(poller, ready, &given, &link) return false
+        }
+        true
+    }
+
+    fn woke(
+        &self,
+        poller linux.Poller,
+        ready linux.Ready,
+        &given orders,
+        &link castLink
+    ) bool {
+        if ready.Token == rendererOrders() {
+            given.Read()
+            return !stopOrdered(&given) && !given.ended
+        }
+        if ready.Token != castChannelToken() return true
+        if ready.Writable return link.Flush(poller)
+        if !link.Fill() {
+            self.failure = "the device closed the connection"
+            return false
+        }
+        while self.failure == "" {
+            const next = link.inbox.Next() else reason {
+                self.failure = reason
+                return false
+            }
+            match next {
+                Some(message): self.message(message, &link)
+                None: {
+                    return link.Flush(poller)
+                }
+            }
+        }
+        false
+    }
+
+    fn message(&self, message cast.Received, &link castLink) void {
+        const kind = cast.TypeOf(message.Payload)
+        if answeredPing(message, kind, &link) return
+        if message.Namespace == cast.ReceiverNamespace() {
+            self.status(message.Payload, kind, &link)
+            return
+        }
+        if message.Namespace == cast.ConnectionNamespace() && kind == "CLOSE" {
+            self.failure = "the device closed the session"
+            return
+        }
+        if message.Namespace != cast.StreamingNamespace() return
+        if kind != "ANSWER" return
+        match cast.ReadAnswer(message.Payload, 1) {
+            Ok(answer): {
+                self.port = answer.Port
+            }
+            Err(reason): {
+                self.failure = reason
+            }
+        }
+    }
+
+    fn status(&self, payload String, kind String, &link castLink) void {
+        if kind == "LAUNCH_ERROR" || kind == "INVALID_REQUEST" {
+            self.failure = "the device could not start mirroring"
+            return
+        }
+        if kind != "RECEIVER_STATUS" || self.offered return
+        const found = cast.ReadApplication(payload, cast.MirroringApp())
+        const app = match found {
+            Some(running): running
+            None: {
+                return
+            }
+        }
+        self.session = text.Copy(app.Session)
+        self.transport = text.Copy(app.Transport)
+        self.offered = true
+        link.Send(self.transport, cast.ConnectionNamespace(), cast.Connect())
+        const video = cast.VideoOffer {
+            Ssrc = self.ssrc
+            Key = copiedBytes(self.key)
+            Mask = copiedBytes(self.mask)
+            Width = 1920
+            Height = 1080
+            Rate = 30
+            BitRate = castBitRate()
+            Delay = castDelay()
+        }
+        link.Send(
+            self.transport,
+            cast.StreamingNamespace(),
+            cast.Offer(1, video)
+        )
+    }
+}
+
+// Answers a heartbeat PING; false when the message is not one.
+fn answeredPing(message cast.Received, kind String, &link castLink) bool {
+    if message.Namespace != cast.HeartbeatNamespace() || kind != "PING" {
+        return false
+    }
+    link.Send(message.Source, cast.HeartbeatNamespace(), cast.Pong())
+    true
+}
+
+fn newCastTalk() own castTalk {
+    const picked = randomOrZeros(4)
+    const ssrc = (byteIn(picked, 0) << 24 | byteIn(picked, 1) << 16 |
+        byteIn(picked, 2) << 8 | byteIn(picked, 3)) | 1
+    own castTalk {
+        session = ""
+        transport = ""
+        offered = false
+        port = 0
+        failure = ""
+        stopped = false
+        ssrc = ssrc
+        key = randomOrZeros(16)
+        mask = randomOrZeros(16)
+    }
+}
+
+fn randomOrZeros(size u64) own bytes.Bytes {
+    const made = crypto.Random(size) else {
+        panic("no random bytes")
+    }
+    made
+}
+
+// The screen streamed to a Cast device that answered the OFFER.
+struct castStream {
+    streamer own cast.Streamer
+    feed own screenFeed
+    media i32
+    target String
+    host String
+    lastBeat u64
+    lastReport u64
+    lastFeedback u64
+    lastKick u64
+    lastFrame u64
+    keyWanted bool
+    said bool
+    ended bool
+
+    fn Run(&self, poller linux.Poller, &given orders, &link castLink) i32 {
+        match poller.Watch(self.media, castMediaToken()) {
+            Ok: {}
+            Err(error): {
+                return failedRenderer(linux.Describe(error))
+            }
+        }
+        const desktop = self.feed.desktop.Descriptor()
+        match poller.Watch(desktop, rendererDesktop()) {
+            Ok: {}
+            Err(error): {
+                return failedRenderer(linux.Describe(error))
+            }
+        }
+        self.report()
+        while !self.ended {
+            self.grab()
+            const ready = poller.Wait(self.waitFor()) else {
+                return 1
+            }
+            if !ready.TimedOut {
+                if !self.woke(poller, ready, &given, &link) break
+            }
+            self.feed.desktop.Expire(nowMilliseconds())
+            if !self.captured() return 1
+            self.timers(poller, &link)
+        }
+        0
+    }
+
+    // Handles what woke the helper; false once the session is over.
+    fn woke(
+        &self,
+        poller linux.Poller,
+        ready linux.Ready,
+        &given orders,
+        &link castLink
+    ) bool {
+        if ready.Token == rendererOrders() {
+            given.Read()
+            return !stopOrdered(&given) && !given.ended
+        }
+        if ready.Token == castChannelToken() {
+            if ready.Writable return link.Flush(poller)
+            if !link.Fill() return false
+            if !self.messages(&link) return false
+            return link.Flush(poller)
+        }
+        if ready.Token == castMediaToken() {
+            self.feedback()
+            return true
+        }
+        if ready.Token != rendererDesktop() return true
+        match self.feed.desktop.Dispatch() {
+            Ok: true
+            Err(reason): {
+                note("desktop: " + reason)
+                false
+            }
+        }
+    }
+
+    // Answers what the device sent; false once it ended the session.
+    fn messages(&self, &link castLink) bool {
+        while true {
+            const next = link.inbox.Next() else reason {
+                note("cast: " + reason)
+                return false
+            }
+            const message = match next {
+                Some(found): found
+                None: {
+                    return true
+                }
+            }
+            const kind = cast.TypeOf(message.Payload)
+            if answeredPing(message, kind, &link) continue
+            if kind == "CLOSE" return false
+            if message.Namespace != cast.ReceiverNamespace() continue
+            if kind != "RECEIVER_STATUS" continue
+            const app = cast.ReadApplication(message.Payload, cast.MirroringApp())
+            match app {
+                Some(found): {}
+                None: {
+                    return false
+                }
+            }
+        }
+        true
+    }
+
+    fn waitFor(&self) i64 {
+        const now = nowMilliseconds()
+        var soonest = self.lastReport + castReportEvery()
+        soonest = earlier(soonest, self.lastBeat + castHeartbeat())
+        soonest = earlier(soonest, self.lastFrame + rendererRefresh())
+        match self.feed.desktop.CaptureDeadline() {
+            Some(at): {
+                soonest = earlier(soonest, at)
+            }
+            None: {}
+        }
+        if soonest <= now return 0
+        const left = i64.From(soonest - now) else {
+            return 1000
+        }
+        left
+    }
+
+    // Starts the next capture while the device keeps up: on a change of
+    // the screen, or at once when it waited long enough or lost a frame.
+    fn grab(&self) void {
+        if self.streamer.TakePictureLoss() {
+            self.keyWanted = true
+        }
+        if self.streamer.InFlight() >= castMostInFlight() return
+        const due = nowMilliseconds() >= self.lastFrame + rendererRefresh()
+        const key = self.keyWanted
+        match self.feed.Grab(key, due || key) {
+            Ok: {}
+            Err(reason): {
+                note("capture: " + reason)
+                self.ended = true
+            }
+        }
+    }
+
+    // Sends the frame the encoder finished, if any; false once the
+    // capture failed.
+    fn captured(&self) bool {
+        const taken = self.feed.TakeCoded() else reason {
+            note("frame: " + reason)
+            return false
+        }
+        const coded = match taken {
+            Some(found): found
+            None: {
+                return true
+            }
+        }
+        const key = hasIdr(coded)
+        if key {
+            self.keyWanted = false
+        }
+        self.lastFrame = nowMilliseconds()
+        const train = self.streamer.Frame(coded, key, clock90k())
+        const packets = train else reason {
+            note("cast frame: " + reason)
+            return false
+        }
+        self.sendTrain($packets)
+        if !self.said {
+            self.said = true
+            say("showing")
+        }
+        true
+    }
+
+    fn sendTrain(&self, $train own cast.Train) void {
+        var held = train
+        while true {
+            const packet = match held.Next() {
+                Some(found): found
+                None: {
+                    return
+                }
+            }
+            // A packet the socket refuses is one the device asks for again.
+            discard linux.SendTo(self.media, self.target, packet)
+        }
+    }
+
+    // Reports the clocks, keeps the channel alive and tells the device
+    // of frames it may have lost.
+    fn timers(&self, poller linux.Poller, &link castLink) void {
+        const now = nowMilliseconds()
+        if now >= self.lastReport + castReportEvery() {
+            self.report()
+        }
+        if now >= self.lastBeat + castHeartbeat() {
+            self.lastBeat = now
+            link.Send(
+                cast.PlatformEndpoint(),
+                cast.HeartbeatNamespace(),
+                cast.Ping()
+            )
+            if !link.Flush(poller) {
+                self.ended = true
+            }
+        }
+        const quiet = now >= self.lastFeedback + castKickAfter() &&
+            now >= self.lastKick + castKickAfter()
+        if !quiet return
+        self.lastKick = now
+        const kick = self.streamer.Kickstart()
+        self.sendTrain($kick)
+    }
+
+    fn report(&self) void {
+        self.lastReport = nowMilliseconds()
+        const packet = self.streamer.Report(ntpNow(), clock90k())
+        // A lost report is followed by the next one.
+        discard linux.SendTo(self.media, self.target, packet)
+    }
+
+    // Reads the device's RTCP and sends again what it lost.
+    fn feedback(&self) void {
+        while true {
+            const received = linux.ReceiveFrom(self.media, 2048) else {
+                return
+            }
+            if hostIn(received.From) != self.host continue
+            self.lastFeedback = nowMilliseconds()
+            match self.streamer.Feedback(received.Data, ntpNow()) {
+                Ok(again): self.sendTrain($again)
+                Err(reason): note("cast feedback: " + reason)
+            }
+        }
+    }
+}

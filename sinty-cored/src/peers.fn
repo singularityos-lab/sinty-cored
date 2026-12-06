@@ -48,8 +48,11 @@ struct peer {
 
 // Returns the stream token a renderer helper was started with.
 fn tokenOf(request String) String {
-    if !text.StartsWith(request, "renderer ") return ""
     const fields = texts.Fields(request)
+    if text.StartsWith(request, "cast ") && fields.Len() >= 3 {
+        return text.Copy(fields.At(2))
+    }
+    if !text.StartsWith(request, "renderer ") return ""
     if fields.Len() < 4 return ""
     text.Copy(fields.At(3))
 }
@@ -133,7 +136,8 @@ methods Daemon {
             session = session
             browser = text.StartsWith(request, "browser ")
             searching = request == "renderers"
-            rendering = text.StartsWith(request, "renderer ")
+            rendering = text.StartsWith(request, "renderer ") ||
+                text.StartsWith(request, "cast ")
             streaming = false
             token = tokenOf(request)
             screen = ""

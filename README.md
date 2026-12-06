@@ -48,9 +48,12 @@ so a laptop or a phone can be the screen of another Sinty device.
   six digit code. A browser that opens the address and types the code gets
   the desktop over WebRTC, coded as H.264 by the GPU. Five wrong codes
   change the code; an unused code ends after ten minutes.
-- **Televisions.** `FindRenderers` looks for UPnP media renderers with SSDP.
-  `ShowOnRenderer` points one at an MPEG transport stream of the desktop,
-  served on port 7412 under a random path only that renderer may fetch.
+- **Televisions.** `FindRenderers` looks for UPnP media renderers with SSDP
+  and for Cast devices with mDNS. `ShowOnRenderer` points a UPnP renderer at
+  an MPEG transport stream of the desktop, served on port 7412 under a random
+  path only that renderer may fetch. A Cast device gets the mirroring
+  application started over TLS on its port 8009, and the desktop as an
+  encrypted H.264 Cast stream over RTP to the UDP port it answers with.
 - **Power.** While a screen is showing the desktop the Core tells
   `sinty-powerd` it is streaming, and which encoder device it uses.
 
@@ -99,8 +102,9 @@ Errors are `dev.sinty.Core1.Error.` followed by `NotAllowed`, `NotPairing`,
 `NoDesktop`, `NoNetwork`, `NotFound` or `Failed`.
 
 Screens and browsers connect on TCP port 7412 and look for the Core on UDP
-port 7413. Renderer searches answer on UDP port 7414, and browser media uses
-UDP ports 7415 to 7422; `sinty-firewalld` opens all of them.
+port 7413. Renderer searches, SSDP and mDNS alike, answer on UDP port 7414,
+and browser media uses UDP ports 7415 to 7422; `sinty-firewalld` opens all
+of them. Cast feedback returns to the port the stream leaves from.
 
 ## Building
 

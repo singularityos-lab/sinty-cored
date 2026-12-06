@@ -4,7 +4,6 @@ import linux
 import sinty.core
 import std.bytes
 import std.text
-import std.time
 import texts
 import webrtc
 import websocket
@@ -689,7 +688,10 @@ fn timestamp90k() u64 {
     (linux.MonotonicMicroseconds() * 9 / 100) & 4294967295
 }
 
-// Returns now as a 64-bit NTP time, to the second.
+// Returns the wall clock now as a 64-bit NTP time.
 fn ntpNow() u64 {
-    (time.Now().Unix() + ntpEpoch()) << 32
+    const micros = linux.ClockMicroseconds()
+    const seconds = micros / 1000000 + ntpEpoch()
+    const fraction = ((micros % 1000000) << 32) / 1000000
+    (seconds << 32) | fraction
 }

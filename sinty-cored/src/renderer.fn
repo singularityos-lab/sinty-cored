@@ -1,6 +1,7 @@
 package sinty.cored
 
 import linux
+import mdns
 import mpegts
 import sinty.core
 import std.bytes
@@ -209,6 +210,7 @@ fn runRendererSearch() i32 {
         }
     }
     const asking = core.TextBytes(upnp.SearchRequest(upnp.RendererType(), 2))
+    const castAsking = mdns.Query(CastService())
     var locations = texts.NewList()
     var sends = 0
     var nextSend = nowMilliseconds()
@@ -217,6 +219,8 @@ fn runRendererSearch() i32 {
         if sends < 2 && nowMilliseconds() >= nextSend {
             // A search that is lost is sent again once.
             discard linux.SendTo(bound, upnp.SearchAddress(), asking)
+            // So is a query for Cast devices.
+            discard linux.SendTo(bound, mdns.QueryAddress(), castAsking)
             sends += 1
             nextSend = nowMilliseconds() + 400
         }
@@ -233,7 +237,9 @@ fn runRendererSearch() i32 {
     linux.CloseDescriptor(bound)
     var index = 0
     while index < locations.Len() {
-        announceRenderer(locations.At(index))
+        if !IsCastLocation(locations.At(index)) {
+            announceRenderer(locations.At(index))
+        }
         index += 1
     }
     0
@@ -242,7 +248,11 @@ fn runRendererSearch() i32 {
 // Takes one answer to the search, kept only when the device names an
 // address of its own.
 fn heard(descriptor i32, &locations texts.List) void {
-    const received = linux.ReceiveFrom(descriptor, 4096) else {
+    const received = linux.ReceiveFrom(descriptor, 9000) else {
+        return
+    }
+    if splitAddress(received.From).port == 5353 {
+        heardCast(received.Data, received.From, &locations)
         return
     }
     const answer = upnp.ReadSearchReply(texts.Lossy(received.Data)) else {
@@ -254,6 +264,21 @@ fn heard(descriptor i32, &locations texts.List) void {
     if address.Host != hostIn(received.From) return
     if locations.Contains(answer.Location) return
     locations.Append(text.Copy(answer.Location))
+}
+
+// Takes one answer to the query for Cast devices and names the device at
+// once: its reply already holds its name.
+fn heardCast(reply bytes.Bytes, from String, &locations texts.List) void {
+    const location = match castLocation(reply, from) {
+        Some(found): found
+        None: {
+            return
+        }
+    }
+    if locations.Contains(location) return
+    locations.Append(text.Copy(location))
+    const name = castName(reply, from)
+    say("renderer " + core.HexOf(location) + " " + core.HexOf(name))
 }
 
 fn announceRenderer(location String) void {

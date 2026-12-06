@@ -1,0 +1,57 @@
+package sinty.cored
+
+import sinty.core as core
+
+fn castReply() String {
+    "0000840000000001000000030b5f676f6f676c6563617374045f746370056c6f63616c" +
+        "00000c0001000000780016134c6976696e672d526f6f6d2d54562d30313233c00cc0" +
+        "2e0010800100001194002b0769643d30313233106d643d5465737420526563656976" +
+        "657211666e3d4c6976696e6720526f6f6d205456c02e002180010000007800190000" +
+        "00001f490b6c6976696e672d726f6f6d056c6f63616c00c08d000180010000007800" +
+        "04c0a80128"
+}
+
+fn castReplyWithoutPort() String {
+    "0000840000000001000000010b5f676f6f676c6563617374045f746370056c6f63616c" +
+        "00000c0001000000780016134c6976696e672d526f6f6d2d54562d30313233c00cc0" +
+        "2e0010800100001194002b0769643d30313233106d643d5465737420526563656976" +
+        "657211666e3d4c6976696e6720526f6f6d205456"
+}
+
+test "a Cast device is reached at the address its reply came from" {
+    const reply = core.UnhexBytes(castReply())
+    match castLocation(reply, "192.168.1.40:5353") {
+        Some(location): {
+            expect(location == "cast:192.168.1.40:8009")
+            expect(IsCastLocation(location))
+        }
+        None: panic("no location")
+    }
+    expect(castName(reply, "192.168.1.40:5353") == "Living Room TV")
+}
+
+test "a reply without a service port is no Cast device" {
+    const reply = core.UnhexBytes(castReplyWithoutPort())
+    match castLocation(reply, "192.168.1.40:5353") {
+        Some(location): panic(location)
+        None: {}
+    }
+    const noise = core.UnhexBytes("00008400")
+    expect(castName(noise, "192.168.1.41:5353") == "192.168.1.41")
+    expect(!IsCastLocation("http://192.168.1.40:49152/desc.xml"))
+}
+
+test "only an access unit with an IDR slice is a keyframe" {
+    expect(hasIdr(core.UnhexBytes("00000001674d00000000000168ee0000000165b8")))
+    expect(hasIdr(core.UnhexBytes("00000165b8")))
+    expect(!hasIdr(core.UnhexBytes("00000001419a0000000141")))
+    expect(!hasIdr(core.UnhexBytes("")))
+}
+
+test "the NTP clock counts from 1900 with a fraction" {
+    const first = ntpNow()
+    const second = ntpNow()
+    expect(second >= first)
+    const seconds = first >> 32
+    expect(seconds > ntpEpoch() + 1700000000)
+}

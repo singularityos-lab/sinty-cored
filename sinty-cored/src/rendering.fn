@@ -55,11 +55,20 @@ methods Daemon {
                 return failure(call, "NoDesktop", core.NoDesktop())
             }
         }
+        const token = newStreamToken()
+        if token == "" return failure(call, "Failed", "no random bytes")
+        if IsCastLocation(location) {
+            self.stopRenderer()
+            self.rendererToken = text.Copy(token)
+            self.rendererLocation = text.Copy(location)
+            const casting = "cast " + core.HexOf(location) + " " + token +
+                self.placeRequest() + self.codecLines() + "\nready"
+            self.launch(0 - 1, casting, true)
+            return dbus.NewReturn(call)
+        }
         const address = upnp.ReadAddress(location) else reason {
             return failure(call, "NotFound", reason)
         }
-        const token = newStreamToken()
-        if token == "" return failure(call, "Failed", "no random bytes")
         self.stopRenderer()
         self.rendererToken = text.Copy(token)
         self.rendererHost = text.Copy(address.Host)
@@ -138,7 +147,7 @@ methods Daemon {
 
     // Writes what a web helper needs to hand a renderer its stream.
     fn streamLine(&self) String {
-        if self.rendererToken == "" return ""
+        if self.rendererHost == "" return ""
         "\nstream " + self.rendererToken + " " + core.HexOf(self.rendererHost)
     }
 }
