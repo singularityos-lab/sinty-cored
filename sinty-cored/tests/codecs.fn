@@ -1,0 +1,88 @@
+package sinty.cored
+
+import std.bytes
+import std.env
+import std.text
+import texts
+
+fn accepting(name String) texts.List {
+    var out = texts.NewList()
+    out.Append(text.Copy(name))
+    out
+}
+
+test "a GPU codec line is picked for a screen that takes H.264" {
+    var codecs = texts.NewList()
+    codecs.Append(GPUCodecLine("/dev/dri/renderD128"))
+    match pickCodec(codecs, accepting("H264")) {
+        Some(line): expect(deviceOf(line) == "/dev/dri/renderD128")
+        None: panic("the GPU was not picked")
+    }
+    match pickCodec(codecs, accepting("VP80")) {
+        Some(line): panic("picked " + line)
+        None: {}
+    }
+}
+
+test "the bit rate grows with the picture and stays in its bounds" {
+    expect(gpuBitrate(1920, 1080) == 8294400)
+    expect(gpuBitrate(16, 16) == 1000000)
+    expect(gpuBitrate(8192, 8192) == 50000000)
+}
+
+fn gpuNode() Option<String> {
+    const configured = env.Get("VAAPI_NODE") else {
+        return .None
+    }
+    configured
+}
+
+test "a picked GPU codes a frame of the desktop" {
+    const node = match gpuNode() {
+        Some(found): found
+        None: {
+            return
+        }
+    }
+    if !gpuEncodes(node) return
+    var codecs = texts.NewList()
+    codecs.Append(GPUCodecLine(node))
+    const line = match pickCodec(codecs, accepting("H264")) {
+        Some(found): found
+        None: {
+            panic("the GPU was not picked")
+        }
+    }
+    var hardware = match hardwareOf(line) {
+        Some(found): found
+        None: {
+            panic("no hardware for the line")
+        }
+    }
+    const opened = hardware.Open(320, 180) else reason {
+        panic(reason)
+    }
+    var coder = opened
+    expect(coder.Format() == 875967048)
+    const made = bytes.NewBuilder(320 * 180 * 4) else {
+        panic("out of memory")
+    }
+    var pixels = made
+    var at u64 = 0
+    while at < 320 * 180 * 4 {
+        // The builder was made for the whole picture.
+        discard pixels.WriteByte(at % 251)
+        at += 1
+    }
+    const picture = pixels.Finish() else {
+        panic("out of memory")
+    }
+    const coded = coder.Encode(picture, 320 * 4) else reason {
+        panic(reason)
+    }
+    const size = coded.Len() else {
+        panic("no size")
+    }
+    expect(size > 32)
+    coder.Close()
+}

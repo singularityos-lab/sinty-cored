@@ -12,6 +12,7 @@ import std.text
 import sysfiles
 import texts
 import v4l2
+import vaapi
 
 fn note(message String) void {
     // Nothing can be done about a standard error that is closed.
@@ -55,13 +56,22 @@ fn options() flags.Set {
         v4l2.DefaultHelper(),
         "helper that reaches codecs behind a vendor V4L2 library, none when empty"
     )
+    set.String(
+        "gpu",
+        vaapi.DefaultNode(),
+        "render node of a GPU that codes H.264 through VA-API, none when empty"
+    )
     set
 }
 
 // Finds the hardware encoders once, each written as a line the helper of
-// a session reads back.
-fn foundCodecs(dir String, helper String) texts.List {
+// a session reads back: the GPU first, then the Video4Linux codecs, best
+// first.
+fn foundCodecs(dir String, helper String, gpu String) texts.List {
     var out = texts.NewList()
+    if gpu != "" && gpuEncodes(gpu) {
+        out.Append(GPUCodecLine(gpu))
+    }
     if dir == "" return out
     var nodes = v4l2.ProxyNodes()
     var found = v4l2.FindAll(dir, helper, &nodes, true)
@@ -72,6 +82,18 @@ fn foundCodecs(dir String, helper String) texts.List {
         }
     }
     out
+}
+
+// Tells whether the GPU behind a render node opens an H.264 encoder.
+fn gpuEncodes(node String) bool {
+    match vaapi.NewEncoder(node, 640, 360, 1000000, 30, 30) {
+        Ok(found): {
+            var encoder = found
+            encoder.Close()
+            true
+        }
+        Err(reason): false
+    }
 }
 
 // Returns the name of the computer: /etc/hostname, or the kernel's.
@@ -222,7 +244,11 @@ fn main(arguments [String]) i32 {
         diskSize = diskSize
         runtime = set.Text("runtime")
         ble = !set.On("no-ble")
-        codecs = foundCodecs(set.Text("codecs"), set.Text("codec-helper"))
+        codecs = foundCodecs(
+            set.Text("codecs"),
+            set.Text("codec-helper"),
+            set.Text("gpu")
+        )
     }
     var daemon = newDaemon($bus, $store, $made, $config)
     match daemon.start() {

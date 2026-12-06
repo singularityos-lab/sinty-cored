@@ -3,6 +3,7 @@ name sinty.cored
 version 1.0.0
 language 1
 source src
+test_source tests
 dependency sinty.core 1.0.0 path ../core
 dependency busservice ^0.1.19 registry foundation
 dependency dbus ^0.1.5 registry foundation
@@ -15,3 +16,4 @@ dependency sysfiles ^0.1.5 registry foundation
 dependency texts ^0.1.10 registry foundation
 dependency users ^0.1.2 registry foundation
 dependency v4l2 ^0.1.5 registry foundation
+dependency vaapi ^0.1.1 registry foundation
