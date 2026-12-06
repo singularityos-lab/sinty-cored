@@ -100,6 +100,13 @@ struct Daemon {
     browserAddress String
     browserUntil u64
     browserMisses u64
+    rendererSearching bool
+    rendererLocations texts.List
+    rendererShowings texts.List
+    rendererToken String
+    rendererHost String
+    rendererLocation String
+    rendererShowing String
     screens own core.CoreScreens
     listener i32
     discovery i32
@@ -171,6 +178,9 @@ struct Daemon {
         values.Text("PairingScreen", self.pairingScreen)
         values.Text("BrowserAddress", self.browserAddress)
         values.Text("BrowserCode", self.browserCode)
+        values.Shaped("Renderers", self.renderersShape())
+        values.Flag("Searching", self.rendererSearching)
+        values.Text("RendererShowing", self.rendererShowing)
         values.Text("Route", self.route)
         values.Text("Direct", self.direct)
         values.Text("Phone", self.phone)
@@ -452,7 +462,7 @@ struct Daemon {
                         return
                     }
                     self.bus.Forget(descriptor)
-                    if text.StartsWith(entry.head, "47455420") {
+                    if isWebRequest(entry.head) {
                         self.startBrowser(descriptor, entry.head)
                         return
                     }
@@ -598,6 +608,12 @@ fn descriptorToken(descriptor i32) u64 {
     token
 }
 
+// Tells whether a connection opened with an HTTP GET or HEAD, given its
+// first bytes in hex.
+fn isWebRequest(head String) bool {
+    text.StartsWith(head, "47455420") || text.StartsWith(head, "48454144")
+}
+
 fn nowMilliseconds() u64 {
     linux.MonotonicMicroseconds() / 1000
 }
@@ -651,6 +667,13 @@ fn newDaemon(
         browserAddress = ""
         browserUntil = 0
         browserMisses = 0
+        rendererSearching = false
+        rendererLocations = texts.NewList()
+        rendererShowings = texts.NewList()
+        rendererToken = ""
+        rendererHost = ""
+        rendererLocation = ""
+        rendererShowing = ""
         screens = core.NoCoreScreens()
         listener = 0 - 1
         discovery = 0 - 1

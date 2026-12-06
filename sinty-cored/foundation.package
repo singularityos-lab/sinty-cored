@@ -20,3 +20,5 @@ dependency vaapi ^0.1.1 registry foundation
 dependency webrtc ^0.1.0 registry foundation
 dependency websocket ^0.1.0 registry foundation
 dependency crypto ^0.1.4 registry foundation
+dependency mpegts ^0.1.0 registry foundation
+dependency upnp ^0.1.0 registry foundation

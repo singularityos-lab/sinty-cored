@@ -1,0 +1,153 @@
+package sinty.cored
+
+import busservice
+import crypto
+import dbus
+import sinty.core
+import std.text
+import texts
+import upnp
+
+methods Daemon {
+    // Starts looking for media renderers on the network; the ones found
+    // fill the Renderers property.
+    fn findRenderers(&self) void {
+        if self.rendererSearching return
+        self.rendererSearching = true
+        self.rendererLocations = texts.NewList()
+        self.rendererShowings = texts.NewList()
+        self.changed("Searching")
+        self.changed("Renderers")
+        self.launch(0 - 1, "renderers", false)
+    }
+
+    fn renderersShape(self) busservice.Shape {
+        var shape = busservice.NewShape("a(ss)")
+        shape.Count(self.rendererLocations.Len())
+        var index = 0
+        while index < self.rendererLocations.Len() {
+            shape.Text(self.rendererLocations.At(index))
+            shape.Text(self.rendererShowings.At(index))
+            index += 1
+        }
+        shape
+    }
+
+    fn rendererFound(&self, location String, name String) void {
+        if self.rendererLocations.Contains(location) return
+        self.rendererLocations.Append(text.Copy(location))
+        self.rendererShowings.Append(text.Copy(name))
+        self.changed("Renderers")
+    }
+
+    // Shows the desktop on a renderer the last search found.
+    fn showOnRenderer(&self, call dbus.Message, location String) own dbus.Message {
+        const index = self.rendererLocations.Find(location)
+        if index < 0 {
+            return failure(call, "NotFound", "no renderer was found at this address")
+        }
+        if !hasH264(self.config.codecs) {
+            return failure(call, "NoEncoder", "no encoder codes H.264 for a renderer")
+        }
+        match self.desktop.Socket() {
+            Some(found): {}
+            None: {
+                return failure(call, "NoDesktop", core.NoDesktop())
+            }
+        }
+        const address = upnp.ReadAddress(location) else reason {
+            return failure(call, "NotFound", reason)
+        }
+        const token = newStreamToken()
+        if token == "" return failure(call, "Failed", "no random bytes")
+        self.stopRenderer()
+        self.rendererToken = text.Copy(token)
+        self.rendererHost = text.Copy(address.Host)
+        self.rendererLocation = text.Copy(location)
+        self.rendererShowing = ""
+        const request = "renderer " + core.HexOf(location) + " " +
+            core.HexOf(self.config.name) + " " + token + " " +
+            texts.FormatUnsigned(self.config.port, 10)
+        self.launch(0 - 1, request, true)
+        dbus.NewReturn(call)
+    }
+
+    // Stops showing the desktop on a renderer.
+    fn stopRenderer(&self) void {
+        const was = self.rendererToken != "" || self.rendererShowing != ""
+        self.rendererToken = ""
+        self.rendererHost = ""
+        self.rendererLocation = ""
+        self.rendererShowing = ""
+        var count = self.peers.Len()
+        while count > 0 {
+            count -= 1
+            match self.peers.Dequeue() {
+                Some(found): {
+                    var running = found
+                    if running.rendering || running.streaming {
+                        running.tell("stop")
+                    }
+                    self.peers.Enqueue($running)
+                }
+                None: {}
+            }
+        }
+        if was {
+            self.changed("RendererShowing")
+        }
+    }
+
+    fn rendererShown(&self) void {
+        self.rendererShowing = text.Copy(self.rendererLocation)
+        self.changed("RendererShowing")
+    }
+
+    fn rendererFailed(&self, reason String) void {
+        self.rendererToken = ""
+        self.rendererHost = ""
+        self.rendererLocation = ""
+        self.rendererShowing = ""
+        self.changed("RendererShowing")
+        var shape = busservice.NewShape("s")
+        shape.Text(reason)
+        self.announce("RendererFailed", shape)
+    }
+
+    // Takes a line a renderer helper wrote; false when it is not one.
+    fn rendererLine(&self, &running peer, fields texts.List) bool {
+        const word = fields.At(0)
+        if word == "renderer" && fields.Len() == 3 && running.searching {
+            self.rendererFound(core.UnhexText(fields.At(1)), core.UnhexText(fields.At(2)))
+            return true
+        }
+        const current = running.rendering && running.token == self.rendererToken
+        if word == "showing" && current {
+            self.rendererShown()
+            return true
+        }
+        if word == "failed" && fields.Len() == 2 && current {
+            self.rendererFailed(core.UnhexText(fields.At(1)))
+            return true
+        }
+        if word == "open" && fields.Len() == 4 && fields.At(1) == "renderer" {
+            running.streaming = true
+        }
+        false
+    }
+
+    // Writes what a web helper needs to hand a renderer its stream.
+    fn streamLine(&self) String {
+        if self.rendererToken == "" return ""
+        "\nstream " + self.rendererToken + " " + core.HexOf(self.rendererHost)
+    }
+}
+
+// Returns 32 random hex digits, the part of the stream address no one on
+// the network can guess.
+fn newStreamToken() String {
+    const raw = crypto.Random(16) else {
+        return ""
+    }
+    core.HexBytes(raw)
+}

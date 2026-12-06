@@ -124,16 +124,21 @@ methods Daemon {
         self.changed("BrowserCode")
     }
 
-    // Hands a browser's request to a helper, or tells it nothing is shown.
+    // Hands a web request to a helper: a browser's page and code, or a
+    // renderer's stream; tells it nothing is shown otherwise.
     fn startBrowser(&self, descriptor i32, head String) void {
-        if self.browserCode == "" {
+        if self.browserCode == "" && self.rendererToken == "" {
             // A browser that left needs no answer.
             discard linux.WriteAll(descriptor, NotShowingResponse())
             linux.CloseDescriptor(descriptor)
             return
         }
-        const request = "browser " + core.HexOf(self.browserCode) + " " + head +
-            self.placeRequest() + self.codecLines() + "\nready"
+        var code = "-"
+        if self.browserCode != "" {
+            code = core.HexOf(self.browserCode)
+        }
+        const request = "browser " + code + " " + head + self.placeRequest() +
+            self.codecLines() + self.streamLine() + "\nready"
         self.launch(descriptor, request, true)
     }
 

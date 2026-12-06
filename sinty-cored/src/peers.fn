@@ -17,6 +17,10 @@ struct peer {
     pending String
     session bool
     browser bool
+    searching bool
+    rendering bool
+    streaming bool
+    token String
     screen String
     screenName String
     inputOnly bool
@@ -40,6 +44,14 @@ struct peer {
             self.output = 0 - 1
         }
     }
+}
+
+// Returns the stream token a renderer helper was started with.
+fn tokenOf(request String) String {
+    if !text.StartsWith(request, "renderer ") return ""
+    const fields = texts.Fields(request)
+    if fields.Len() < 4 return ""
+    text.Copy(fields.At(3))
 }
 
 fn numberIn(value String) u64 {
@@ -91,12 +103,16 @@ methods Daemon {
         program.Input = input.Reader
         program.Output = output.Writer
         program.Error = 2
-        program.Passed = texts.FormatUnsigned(descriptorToken(descriptor), 10)
-        program.PassedNames = "screen"
+        if descriptor >= 0 {
+            program.Passed = texts.FormatUnsigned(descriptorToken(descriptor), 10)
+            program.PassedNames = "screen"
+        }
         const started = linux.Start(program)
         linux.CloseDescriptor(input.Reader)
         linux.CloseDescriptor(output.Writer)
-        linux.CloseDescriptor(descriptor)
+        if descriptor >= 0 {
+            linux.CloseDescriptor(descriptor)
+        }
         const process = match started {
             Ok(found): found
             Err(error): {
@@ -116,6 +132,10 @@ methods Daemon {
             pending = ""
             session = session
             browser = text.StartsWith(request, "browser ")
+            searching = request == "renderers"
+            rendering = text.StartsWith(request, "renderer ")
+            streaming = false
+            token = tokenOf(request)
             screen = ""
             screenName = ""
             inputOnly = false
@@ -256,6 +276,7 @@ methods Daemon {
             self.browserMissed()
             return
         }
+        if self.rendererLine(&running, fields) return
         if word == "result" && fields.Len() == 2 {
             running.result = text.Copy(fields.At(1))
             return
@@ -334,6 +355,21 @@ methods Daemon {
     }
 
     fn finished(&self, running peer) void {
+        if running.searching {
+            self.rendererSearching = false
+            self.changed("Searching")
+            return
+        }
+        if running.rendering {
+            if running.token == self.rendererToken && self.rendererToken != "" {
+                self.rendererToken = ""
+                self.rendererHost = ""
+                self.rendererLocation = ""
+                self.rendererShowing = ""
+                self.changed("RendererShowing")
+            }
+            return
+        }
         if !running.session {
             self.pairingScreen = ""
             self.changed("PairingScreen")

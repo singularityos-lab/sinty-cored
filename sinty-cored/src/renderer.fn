@@ -1,0 +1,572 @@
+package sinty.cored
+
+import linux
+import mpegts
+import sinty.core
+import std.bytes
+import std.text
+import texts
+import upnp
+
+// Tokens the renderer helpers watch their descriptors under.
+fn rendererSocket() u64 {
+    1
+}
+
+fn rendererOrders() u64 {
+    2
+}
+
+fn rendererDesktop() u64 {
+    3
+}
+
+// Holds how long renderers have to answer a search, and how long one
+// request to a renderer may take.
+fn rendererSearchTime() u64 {
+    3000
+}
+
+fn rendererRequestTime() u64 {
+    4000
+}
+
+// Holds the longest a renderer waits for a frame while the screen does
+// not change; televisions give up on a stream that goes quiet.
+fn rendererRefresh() u64 {
+    500
+}
+
+// Holds how far behind its clock reference a frame is shown, in 90 kHz
+// ticks.
+fn rendererDelay() u64 {
+    27000
+}
+
+// Returns the path a renderer fetches the stream of `token` from.
+fn StreamPath(token String) String {
+    "/screen/" + token + ".ts"
+}
+
+// What a request to a renderer gave and the address it left from.
+struct exchanged {
+    response upnp.Response
+    local String
+}
+
+// Sends one request to `endpoint` and reads the whole answer by `until`.
+fn exchange(
+    endpoint String,
+    request String,
+    until u64
+) Result<exchanged, String> {
+    const started = linux.ConnectInternet(endpoint) else error {
+        return .Err(endpoint + ": " + linux.Describe(error))
+    }
+    const result = talk(started, request, until)
+    linux.CloseDescriptor(started)
+    result
+}
+
+fn talk(descriptor i32, request String, until u64) Result<exchanged, String> {
+    const poller = linux.NewPoller() else error {
+        return .Err(linux.Describe(error))
+    }
+    match ready(poller, descriptor, until) {
+        Ok: {}
+        Err(reason): {
+            return .Err(reason)
+        }
+    }
+    const local = linux.LocalAddress(descriptor) else error {
+        return .Err(linux.Describe(error))
+    }
+    if !sendAll(descriptor, core.TextBytes(request)) {
+        return .Err("the renderer closed the connection")
+    }
+    const response = answerOf(poller, descriptor, until) else reason {
+        return .Err(reason)
+    }
+    .Ok(exchanged { response = response local = local })
+}
+
+// Waits for a connection started with `ConnectInternet` to come up.
+fn ready(poller linux.Poller, descriptor i32, until u64) Result<void, String> {
+    match poller.Watch(descriptor, rendererSocket()) {
+        Ok: {}
+        Err(error): {
+            return .Err(linux.Describe(error))
+        }
+    }
+    match poller.WatchWritable(descriptor, rendererSocket(), true) {
+        Ok: {}
+        Err(error): {
+            return .Err(linux.Describe(error))
+        }
+    }
+    const woke = poller.Wait(leftMilliseconds(until)) else error {
+        return .Err(linux.Describe(error))
+    }
+    if woke.TimedOut return .Err("the renderer did not answer")
+    match linux.ConnectOutcome(descriptor) {
+        Ok: {}
+        Err(error): {
+            return .Err(linux.Describe(error))
+        }
+    }
+    match poller.WatchWritable(descriptor, rendererSocket(), false) {
+        Ok: .Ok
+        Err(error): .Err(linux.Describe(error))
+    }
+}
+
+fn answerOf(
+    poller linux.Poller,
+    descriptor i32,
+    until u64
+) Result<upnp.Response, String> {
+    var received = core.TextBytes("")
+    while true {
+        const ready = poller.Wait(leftMilliseconds(until)) else error {
+            return .Err(linux.Describe(error))
+        }
+        if ready.TimedOut return .Err("the renderer did not answer")
+        const chunk = linux.ReadSome(descriptor, 65536) else error {
+            if linux.ErrorNumber(error) == 11 continue
+            return .Err(linux.Describe(error))
+        }
+        const closed = byteCount(chunk) == 0
+        received = appended(received, chunk)
+        match upnp.ReadResponse(texts.Lossy(received), closed) {
+            Ok(found): {
+                return .Ok(found)
+            }
+            Err(reason): {
+                if reason != upnp.Incomplete() return .Err(reason)
+            }
+        }
+        if byteCount(received) > 1048576 {
+            return .Err("the renderer answered too much")
+        }
+    }
+    .Err("the renderer did not answer")
+}
+
+// A renderer as its description gives it, and the address the request
+// for it left from.
+struct described {
+    renderer upnp.Renderer
+    local String
+}
+
+fn describe(location String, until u64) Result<described, String> {
+    const address = upnp.ReadAddress(location) else reason {
+        return .Err(reason)
+    }
+    const fetched = exchange(
+        address.Endpoint(),
+        upnp.GetRequest(address),
+        until
+    ) else reason {
+        return .Err(reason)
+    }
+    if fetched.response.Status != 200 {
+        return .Err("the renderer has no description")
+    }
+    const read = upnp.ReadRenderer(fetched.response.Body, location)
+    const renderer = read else reason {
+        return .Err(reason)
+    }
+    .Ok(described { renderer = renderer local = text.Copy(fetched.local) })
+}
+
+// Runs one action on a renderer and reads its answer.
+fn act(endpoint String, request String) Result<void, String> {
+    const until = nowMilliseconds() + rendererRequestTime()
+    const done = exchange(endpoint, request, until) else reason {
+        return .Err(reason)
+    }
+    upnp.ReadActionReply(done.response)
+}
+
+// Looks for media renderers on the network and prints each one found:
+// `renderer <location> <name>` in hex.
+fn runRendererSearch() i32 {
+    const where = joinAddress("0.0.0.0", core.RendererSearchPort())
+    const bound = linux.BindInternet(where) else error {
+        note("renderer search: " + linux.Describe(error))
+        return 1
+    }
+    const poller = linux.NewPoller() else {
+        linux.CloseDescriptor(bound)
+        return 1
+    }
+    match poller.Watch(bound, rendererSocket()) {
+        Ok: {}
+        Err(error): {
+            linux.CloseDescriptor(bound)
+            return 1
+        }
+    }
+    const asking = core.TextBytes(upnp.SearchRequest(upnp.RendererType(), 2))
+    var locations = texts.NewList()
+    var sends = 0
+    var nextSend = nowMilliseconds()
+    const until = nowMilliseconds() + rendererSearchTime()
+    while nowMilliseconds() < until {
+        if sends < 2 && nowMilliseconds() >= nextSend {
+            // A search that is lost is sent again once.
+            discard linux.SendTo(bound, upnp.SearchAddress(), asking)
+            sends += 1
+            nextSend = nowMilliseconds() + 400
+        }
+        var wake = until
+        if sends < 2 {
+            wake = earlier(until, nextSend)
+        }
+        const ready = poller.Wait(leftMilliseconds(wake)) else {
+            break
+        }
+        if ready.TimedOut continue
+        heard(bound, &locations)
+    }
+    linux.CloseDescriptor(bound)
+    var index = 0
+    while index < locations.Len() {
+        announceRenderer(locations.At(index))
+        index += 1
+    }
+    0
+}
+
+// Takes one answer to the search, kept only when the device names an
+// address of its own.
+fn heard(descriptor i32, &locations texts.List) void {
+    const received = linux.ReceiveFrom(descriptor, 4096) else {
+        return
+    }
+    const answer = upnp.ReadSearchReply(texts.Lossy(received.Data)) else {
+        return
+    }
+    const address = upnp.ReadAddress(answer.Location) else {
+        return
+    }
+    if address.Host != hostIn(received.From) return
+    if locations.Contains(answer.Location) return
+    locations.Append(text.Copy(answer.Location))
+}
+
+fn announceRenderer(location String) void {
+    const until = nowMilliseconds() + rendererRequestTime()
+    match describe(location, until) {
+        Ok(found): {
+            var name = text.Copy(found.renderer.Name)
+            if name == "" {
+                name = locationHost(location)
+            }
+            say("renderer " + core.HexOf(location) + " " + core.HexOf(name))
+        }
+        Err(reason): {}
+    }
+}
+
+fn locationHost(location String) String {
+    match upnp.ReadAddress(location) {
+        Ok(found): text.Copy(found.Host)
+        Err(reason): ""
+    }
+}
+
+// Points a renderer at the stream of `token` on the Core's `port`, then
+// waits for the daemon to stop it.
+fn runRenderer(
+    &given orders,
+    location String,
+    title String,
+    token String,
+    port u64
+) i32 {
+    // Without non-blocking input the helper would wait on the daemon.
+    discard linux.DoNotWait(0)
+    const until = nowMilliseconds() + rendererRequestTime()
+    const found = describe(location, until) else reason {
+        return failedRenderer(reason)
+    }
+    const control = upnp.ReadAddress(found.renderer.Transport) else reason {
+        return failedRenderer(reason)
+    }
+    const host = hostIn(found.local)
+    const uri = "http://" + joinAddress(host, port) + StreamPath(token)
+    const endpoint = control.Endpoint()
+    match act(endpoint, upnp.SetUriRequest(control, uri, title)) {
+        Ok: {}
+        Err(reason): {
+            return failedRenderer(reason)
+        }
+    }
+    match act(endpoint, upnp.PlayRequest(control)) {
+        Ok: {}
+        Err(reason): {
+            return failedRenderer(reason)
+        }
+    }
+    say("showing")
+    waitForStop(&given)
+    match act(endpoint, upnp.StopRequest(control)) {
+        Ok: {}
+        Err(reason): note("renderer stop: " + reason)
+    }
+    0
+}
+
+fn failedRenderer(reason String) i32 {
+    note("renderer: " + reason)
+    say("failed " + core.HexOf(reason))
+    1
+}
+
+fn waitForStop(&given orders) void {
+    const poller = linux.NewPoller() else {
+        return
+    }
+    match poller.Watch(0, rendererOrders()) {
+        Ok: {}
+        Err(error): {
+            return
+        }
+    }
+    while true {
+        const ready = poller.Wait(60000) else {
+            return
+        }
+        if ready.TimedOut continue
+        given.Read()
+        if stopOrdered(&given) || given.ended return
+    }
+}
+
+// Sends the desktop to a renderer that fetched its stream, as an MPEG
+// transport stream over the connection it opened.
+fn runStream(&given orders, method String, place sessionPlace) i32 {
+    if method == "HEAD" {
+        reply(core.TextBytes(upnp.StreamResponse()))
+        return 0
+    }
+    const fed = openFeed(place) else reason {
+        note("stream: " + reason)
+        reply(httpResponse("503 Service Unavailable", "text/plain", ""))
+        return 0
+    }
+    reply(core.TextBytes(upnp.StreamResponse()))
+    // Without a non-blocking socket a slow renderer would hold the capture.
+    discard linux.DoNotWait(socketDescriptor())
+    var shown = own streamShow {
+        feed = fed
+        muxer = mpegts.NewMuxer(rendererDelay())
+        pending = core.TextBytes("")
+        sent = 0
+        writing = false
+        lastFrame = nowMilliseconds()
+        said = false
+        ended = false
+    }
+    shown.Run(&given)
+}
+
+// Feeds one renderer.
+struct streamShow {
+    feed own screenFeed
+    muxer own mpegts.Muxer
+    pending own bytes.Bytes
+    sent u64
+    writing bool
+    lastFrame u64
+    said bool
+    ended bool
+
+    fn Run(&self, &given orders) i32 {
+        const made = linux.NewPoller() else {
+            self.feed.Close()
+            return 1
+        }
+        const poller = made
+        var code i32 = 1
+        if self.watch(poller) {
+            code = self.serve(poller, &given)
+        }
+        self.feed.Close()
+        code
+    }
+
+    fn watch(&self, poller linux.Poller) bool {
+        match poller.Watch(0, rendererOrders()) {
+            Ok: {}
+            Err(error): {
+                return false
+            }
+        }
+        match poller.Watch(socketDescriptor(), rendererSocket()) {
+            Ok: {}
+            Err(error): {
+                return false
+            }
+        }
+        match poller.Watch(self.feed.desktop.Descriptor(), rendererDesktop()) {
+            Ok: true
+            Err(error): false
+        }
+    }
+
+    fn serve(&self, poller linux.Poller, &given orders) i32 {
+        while !self.ended {
+            if !self.said {
+                self.said = true
+                say("open renderer " + core.HexOf(remoteHost()) + " 0")
+                if self.feed.device != "" {
+                    say("encoder " + core.HexOf(self.feed.device))
+                }
+            }
+            self.grab()
+            const ready = poller.Wait(self.waitFor()) else {
+                return 1
+            }
+            if !ready.TimedOut {
+                const code = self.woke(poller, ready, &given)
+                if code >= 0 return code
+            }
+            self.feed.desktop.Expire(nowMilliseconds())
+            if !self.captured(poller) return 1
+        }
+        0
+    }
+
+    fn woke(&self, poller linux.Poller, ready linux.Ready, &given orders) i32 {
+        if ready.Token == rendererOrders() {
+            given.Read()
+            if stopOrdered(&given) || given.ended return 0
+        }
+        if ready.Token == rendererSocket() {
+            if ready.Closed return 0
+            if ready.Writable {
+                if !self.flush(poller) return 0
+                return 0 - 1
+            }
+            if !self.drained() return 0
+        }
+        if ready.Token != rendererDesktop() return 0 - 1
+        match self.feed.desktop.Dispatch() {
+            Ok: {}
+            Err(reason): {
+                note("desktop: " + reason)
+                return 1
+            }
+        }
+        0 - 1
+    }
+
+    // Reads and drops what the renderer sent; false once it closed.
+    fn drained(&self) bool {
+        const chunk = linux.ReadSome(socketDescriptor(), 4096) else error {
+            return linux.ErrorNumber(error) == 11
+        }
+        byteCount(chunk) > 0
+    }
+
+    fn waitFor(&self) i64 {
+        const now = nowMilliseconds()
+        var soonest = self.lastFrame + rendererRefresh()
+        match self.feed.desktop.CaptureDeadline() {
+            Some(at): {
+                soonest = earlier(soonest, at)
+            }
+            None: {}
+        }
+        if soonest <= now return 0
+        const left = i64.From(soonest - now) else {
+            return 1000
+        }
+        left
+    }
+
+    // Starts the next capture once the renderer took the last frame: on
+    // a change of the screen, or at once when it has waited long enough.
+    fn grab(&self) void {
+        if self.writing return
+        const due = nowMilliseconds() >= self.lastFrame + rendererRefresh()
+        match self.feed.Grab(false, due) {
+            Ok: {}
+            Err(reason): {
+                note("capture: " + reason)
+                self.ended = true
+            }
+        }
+    }
+
+    fn captured(&self, poller linux.Poller) bool {
+        const taken = self.feed.TakeCoded() else reason {
+            note("frame: " + reason)
+            return false
+        }
+        const coded = match taken {
+            Some(found): found
+            None: {
+                return true
+            }
+        }
+        self.lastFrame = nowMilliseconds()
+        self.pending = self.muxer.H264(coded, clock90k())
+        self.sent = 0
+        self.flush(poller)
+    }
+
+    // Writes what the renderer can take now; false once it left.
+    fn flush(&self, poller linux.Poller) bool {
+        const size = byteCount(self.pending)
+        while self.sent < size {
+            const rest = match self.pending.Slice(self.sent, size) {
+                Ok(found): found
+                Err(error): {
+                    return false
+                }
+            }
+            const wrote = linux.WriteSome(socketDescriptor(), rest) else error {
+                if linux.ErrorNumber(error) != 11 return false
+                return self.wantWrites(poller, true)
+            }
+            self.sent += wrote
+        }
+        self.wantWrites(poller, false)
+    }
+
+    fn wantWrites(&self, poller linux.Poller, on bool) bool {
+        if self.writing == on return true
+        self.writing = on
+        match poller.WatchWritable(socketDescriptor(), rendererSocket(), on) {
+            Ok: true
+            Err(error): false
+        }
+    }
+}
+
+// Names the renderer a web helper may hand the stream of `token` to.
+struct streamGrant {
+    token String
+    host String
+}
+
+// Tells whether the web helper's connection comes from `host`.
+fn fromHost(host String) bool {
+    host != "" && remoteHost() == host
+}
+
+fn remoteHost() String {
+    match linux.RemoteAddress(socketDescriptor()) {
+        Ok(found): hostIn(found)
+        Err(error): ""
+    }
+}
+
+// Returns now on the 90 kHz clock of MPEG, which wraps at 33 bits.
+fn clock90k() u64 {
+    linux.MonotonicMicroseconds() * 9 / 100
+}

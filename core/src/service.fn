@@ -31,6 +31,21 @@ fn DiscoveryPort() u64 {
     7413
 }
 
+// Returns the UDP port the Core looks for media renderers from; their
+// answers come back to it.
+fn RendererSearchPort() u64 {
+    7414
+}
+
+// Returns the first and the last UDP port a browser's stream leaves from.
+fn FirstMediaPort() u64 {
+    7415
+}
+
+fn LastMediaPort() u64 {
+    7422
+}
+
 // Returns what a screen sends to find the Cores near it.
 fn DiscoveryProbe() String {
     "sinty-core?"

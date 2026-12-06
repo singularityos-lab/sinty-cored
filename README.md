@@ -44,6 +44,13 @@ so a laptop or a phone can be the screen of another Sinty device.
   new or reset Core brings back every pairing. When the TPM no longer opens
   the key, the Core starts with a new one and keeps the old blob, which it
   takes back if the TPM opens it again later.
+- **Browsers.** `ShowInBrowser` gives an address on the local network and a
+  six digit code. A browser that opens the address and types the code gets
+  the desktop over WebRTC, coded as H.264 by the GPU. Five wrong codes
+  change the code; an unused code ends after ten minutes.
+- **Televisions.** `FindRenderers` looks for UPnP media renderers with SSDP.
+  `ShowOnRenderer` points one at an MPEG transport stream of the desktop,
+  served on port 7412 under a random path only that renderer may fetch.
 - **Power.** While a screen is showing the desktop the Core tells
   `sinty-powerd` it is streaming, and which encoder device it uses.
 
@@ -76,11 +83,24 @@ allowed to root and to the person signed in on the Core.
 | `PairingRequest(screen)` | signal | |
 | `PairingFinished(screen, result)` | signal | `paired`, `wrong-code`, `cancelled` or `failed`. |
 | `PhoneCommand(device, command)` | signal | |
+| `BrowserAddress`, `BrowserCode` | property `s` | Empty while nothing is shown to browsers. |
+| `ShowInBrowser()` | out `ss` | Address and code for a browser. |
+| `StopBrowser()` | | |
+| `Renderers` | property `a(ss)` | Renderers the last search found: location, name. |
+| `Searching` | property `b` | |
+| `RendererShowing` | property `s` | Location of the renderer showing the desktop. |
+| `FindRenderers()` | | Searches for three seconds. |
+| `ShowOnRenderer(location)` | in `s` | Takes a location from `Renderers`. |
+| `StopRenderer()` | | |
+| `RendererFailed(reason)` | signal | |
 
 Errors are `dev.sinty.Core1.Error.` followed by `NotAllowed`, `NotPairing`,
-`NoLink`, `NotSupported`, `NotABackup`, `WrongCode` or `Failed`.
+`NoLink`, `NotSupported`, `NotABackup`, `WrongCode`, `NoEncoder`,
+`NoDesktop`, `NoNetwork`, `NotFound` or `Failed`.
 
-Screens connect on TCP port 7412 and look for the Core on UDP port 7413.
+Screens and browsers connect on TCP port 7412 and look for the Core on UDP
+port 7413. Renderer searches answer on UDP port 7414, and browser media uses
+UDP ports 7415 to 7422; `sinty-firewalld` opens all of them.
 
 ## Building
 

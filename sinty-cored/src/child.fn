@@ -92,7 +92,19 @@ fn runPeer() i32 {
         }
     }
     const fields = texts.Fields(first)
+    if fields.Len() == 1 && fields.At(0) == "renderers" {
+        return runRendererSearch()
+    }
     if fields.Len() != 5 return 1
+    if fields.At(0) == "renderer" {
+        return runRenderer(
+            &given,
+            core.UnhexText(fields.At(1)),
+            core.UnhexText(fields.At(2)),
+            fields.At(3),
+            numberIn(fields.At(4))
+        )
+    }
     if fields.At(0) == "pair" {
         return runPair(
             &given,
@@ -102,9 +114,11 @@ fn runPeer() i32 {
             fields.At(4)
         )
     }
-    if fields.At(0) != "session" && fields.At(0) != "browser" return 1
+    const kind = fields.At(0)
+    if kind != "session" && kind != "browser" return 1
     var screens = core.NoCoreScreens()
     var codecs = texts.NewList()
+    var stream = streamGrant { token = "" host = "" }
     while true {
         const line = match given.Wait() {
             Some(found): found
@@ -117,6 +131,12 @@ fn runPeer() i32 {
         if words.Len() == 3 && words.At(0) == "screen" {
             screens.Trust(words.At(1), core.UnhexText(words.At(2)))
         }
+        if words.Len() == 3 && words.At(0) == "stream" {
+            stream = streamGrant {
+                token = text.Copy(words.At(1))
+                host = core.UnhexText(words.At(2))
+            }
+        }
         if words.Len() > 1 && words.At(0) == "codec" {
             codecs.Append(text.Copy(texts.Cut(line, " ").After))
         }
@@ -127,7 +147,7 @@ fn runPeer() i32 {
         codecs = codecs
     }
     if fields.At(0) == "browser" {
-        return runBrowser(&given, fields.At(1), fields.At(2), place)
+        return runBrowser(&given, fields.At(1), fields.At(2), place, stream)
     }
     runSession(&given, fields.At(1), fields.At(2), place, $screens)
 }
@@ -1109,7 +1129,10 @@ struct showing {
         const now = nowMicroseconds()
         if now - self.pointedAt < 16000 return
         self.pointedAt = now
-        say("pointer " + texts.FormatUnsigned(u64.From(moved.X), 10) + " " + texts.FormatUnsigned(u64.From(moved.Y), 10))
+        say(
+            "pointer " + texts.FormatUnsigned(u64.From(moved.X), 10) + " " +
+            texts.FormatUnsigned(u64.From(moved.Y), 10)
+        )
     }
 
     // Acts on what the other side's clipboard and drags asked for.

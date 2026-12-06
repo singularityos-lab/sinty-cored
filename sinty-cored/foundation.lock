@@ -11,16 +11,18 @@ package gofiles 0.1.3 sha256:ef3fd058f1b6b1bb710e8caf260c857ff53e68900a666602bbd
 package gojson 0.1.0 sha256:cb7c8f5094976b932aa35a3ab81e48391c149270b9352836d8fead03a870dd22 registry foundation
 package gvariant 0.1.0 sha256:6de2c087fd8ac6aabe8d37d7dd351dd8505e810bab2d8396795822b7928d3902 registry foundation
 package linux 0.2.6 sha256:253d6d3333198647c05e1af95f9bfde3c21319e73bccc1b50ea095aaf7f58574 registry foundation
+package mpegts 0.1.0 sha256:85d1139901787e16fbae0631671a84762bcd51c4373b9e2d0d9c25c99c3f3fe2 registry foundation
 package pixels 0.1.2 sha256:b286c9dca93ebf15ab8a9b2d83750b9096a4d03f965a6448ab6ddeec49d89af0 registry foundation
 package reals 0.1.4 sha256:ff4baa3e7e3e3c7e963f0d016fac9bfda77aea7fbc4105cd24ccb1773ed8786c registry foundation
 package rtp 0.1.0 sha256:2086ea0ac3a4255614ad16fe4cc37affbd9b14fae17bca4327aa8eb288daa080 registry foundation
-package sinty.core 1.0.0 sha256:3694898cc5bbd8a15a72cb061b397832b9294a596507f4b24a6736e8237f62f8 path ../core
+package sinty.core 1.0.0 sha256:cc36ef43c307761bc48b7255988ee27bfa37146794aca6fe7aff5c82e753e199 path ../core
 package sintysystem 0.2.2 sha256:85b6b1219ff6ce3605eb221c4a13663ed6b9b616ac913e90a7e957c1e6b68ce2 registry foundation
 package srtp 0.1.0 sha256:efb3e83309d95ef3b54c5e03b8e6bd95e48b6e725c0fe9b3e8f095648dbc993b registry foundation
 package stun 0.1.0 sha256:8a42d71352325543f931ffb330a6af7804eb3980e01b9c6384fdc25e24d176a3 registry foundation
 package sysfiles 0.1.5 sha256:be21c7606b41621a88bd5ba5298d55ed69b616302b321cd05861dfc69a7d67a3 registry foundation
 package tar 0.1.0 sha256:c872ccf30ca9d97bfb3c3e2fddca6be032ced1812220767a8cc76edf8f419ff7 registry foundation
 package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
+package upnp 0.1.0 sha256:2550e8a2052e027809577aabc719bf700fa93714ef36045c27656c94011d2b17 registry foundation
 package users 0.1.2 sha256:f7665909a37b0e3917282a6523f25e3e45736961b0c508815f2392302fb8b6e5 registry foundation
 package v4l2 0.1.6 sha256:dd62a5fdeb593f4b8b619b4adaeb8d1028f2f2156abddf8c3d371e596142b5c0 registry foundation
 package vaapi 0.1.1 sha256:280d78bb9a8e465533ad4b38fd69a6f6d6c11f6ef429c92ad407774e84b382ae registry foundation
@@ -28,6 +30,7 @@ package wayland 0.1.3 sha256:8d5a678afca1494bba8cf7734a33ec4a43a7d9f5240501c575d
 package webrtc 0.1.0 sha256:03fa2dc6aef6714a180a543bb630bb9a88c9ed4a867c6ba4dc75b1ae2cadff9e registry foundation
 package websocket 0.1.0 sha256:c7465801d43d099def3a1a319e40676b9b8af9c7301277ee403d94d63db45860 registry foundation
 package wpactl 0.1.2 sha256:fa801656fdacf36c463e83c32fc53e8b60e494cfef3b64f1f6b47981880a02d5 registry foundation
+package xml 0.1.0 sha256:1422e0ddb2ab93cb6401043f2721a8b469820cde75a13f132e8fefa0cfa1e640 registry foundation
 edge busservice dbus
 edge busservice linux
 edge busservice texts
@@ -42,6 +45,7 @@ edge gojson texts
 edge gvariant reals
 edge gvariant texts
 edge linux texts
+edge mpegts texts
 edge pixels texts
 edge rtp texts
 edge sinty.core busservice
@@ -65,11 +69,13 @@ edge sinty.cored dbus
 edge sinty.cored flags
 edge sinty.cored gofiles
 edge sinty.cored linux
+edge sinty.cored mpegts
 edge sinty.cored reals
 edge sinty.cored sinty.core
 edge sinty.cored sintysystem
 edge sinty.cored sysfiles
 edge sinty.cored texts
+edge sinty.cored upnp
 edge sinty.cored users
 edge sinty.cored v4l2
 edge sinty.cored vaapi
@@ -85,6 +91,8 @@ edge stun flate
 edge sysfiles linux
 edge sysfiles texts
 edge tar texts
+edge upnp texts
+edge upnp xml
 edge users linux
 edge users texts
 edge v4l2 gofiles
@@ -104,3 +112,4 @@ edge websocket crypto
 edge websocket texts
 edge wpactl linux
 edge wpactl texts
+edge xml texts

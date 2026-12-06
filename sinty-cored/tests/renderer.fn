@@ -1,0 +1,28 @@
+package sinty.cored
+
+import std.text
+
+test "a stream token is 32 hex digits and changes" {
+    const first = newStreamToken()
+    expect(text.ByteLen(first) == 32)
+    expect(newStreamToken() != first)
+    expect(StreamPath(first) == "/screen/" + first + ".ts")
+}
+
+test "a renderer helper carries its own token" {
+    expect(tokenOf("renderer 6c 54 00ff 7412") == "00ff")
+    expect(tokenOf("renderers") == "")
+    expect(tokenOf("browser - 4745 ") == "")
+}
+
+test "the MPEG clock counts 90 kHz ticks" {
+    const before = clock90k()
+    const after = clock90k()
+    expect(after >= before)
+}
+
+test "a GET or a HEAD goes to the web helper" {
+    expect(isWebRequest("474554202f"))
+    expect(isWebRequest("484541442f"))
+    expect(!isWebRequest("0000000201"))
+}

@@ -1,0 +1,179 @@
+package sinty.cored
+
+import sinty.core
+import std.bytes
+import std.text
+import texts
+import v4l2
+import vaapi
+
+// Captures the desktop and codes it as H.264 for a viewer that is not a
+// Sinty screen: a browser or a renderer on the network.
+struct screenFeed {
+    desktop own core.WaylandDesktop
+    hardware own core.StreamHardware
+    coder Option<own core.StreamCoder>
+    coderOpen bool
+    device String
+    width u32
+    height u32
+    capturing bool
+    keyPending bool
+
+    // Starts the next capture unless one runs: at once when `key` asks
+    // for a key frame or `now` is set, otherwise when the screen changes.
+    fn Grab(&self, key bool, now bool) Result<void, String> {
+        if key {
+            self.keyPending = true
+        }
+        if self.capturing return .Ok
+        const onDamage = !self.keyPending && !now
+        match self.desktop.StartCapture(true, onDamage) {
+            Ok: {
+                self.capturing = true
+                .Ok
+            }
+            Err(reason): .Err(reason)
+        }
+    }
+
+    // Codes the frame a finished capture gave; nothing while none did.
+    fn TakeCoded(&self) Result<Option<own bytes.Bytes>, String> {
+        const taken = match self.desktop.TakeCaptured() {
+            Some(found): found
+            None: {
+                return .Ok(.None)
+            }
+        }
+        self.capturing = false
+        var done = taken
+        if done.Failure != "" return .Err(text.Copy(done.Failure))
+        const frame = match done.TakeFrame() {
+            Some(found): found
+            None: {
+                return .Ok(.None)
+            }
+        }
+        const coded = self.code(
+            frame.Width,
+            frame.Height,
+            frame.Stride,
+            frame.Pixels
+        ) else reason {
+            return .Err(reason)
+        }
+        if byteCount(coded) == 0 return .Ok(.None)
+        .Ok(.Some(coded))
+    }
+
+    fn code(
+        &self,
+        width u32,
+        height u32,
+        stride u64,
+        pixels bytes.Bytes
+    ) Result<own bytes.Bytes, String> {
+        if !self.coderOpen || width != self.width || height != self.height {
+            self.closeCoder()
+            const made = self.hardware.Open(width, height) else reason {
+                return .Err(reason)
+            }
+            self.coder = .Some(made)
+            self.coderOpen = true
+            self.width = width
+            self.height = height
+            self.keyPending = false
+        }
+        var held = replace self.coder with .None
+        const result = match held {
+            Some(found): {
+                var coder = found
+                if self.keyPending {
+                    coder.KeyFrame()
+                    self.keyPending = false
+                }
+                const coded = coder.Encode(pixels, stride)
+                self.coder = .Some(coder)
+                coded
+            }
+            None: .Err("no coder")
+        }
+        result
+    }
+
+    fn closeCoder(&self) void {
+        self.coderOpen = false
+        const gone = replace self.coder with .None
+        match gone {
+            Some(found): {
+                var closing = found
+                closing.Close()
+            }
+            None: {}
+        }
+    }
+
+    fn Close(&self) void {
+        self.closeCoder()
+        self.desktop.Close()
+    }
+}
+
+// Connects to the desktop and picks the H.264 encoder a viewer gets.
+fn openFeed(place sessionPlace) Result<own screenFeed, String> {
+    const line = match h264Codec(place.codecs) {
+        Some(found): found
+        None: {
+            return .Err("no H.264 encoder")
+        }
+    }
+    if place.socket == "" return .Err(core.NoDesktop())
+    const connected = core.ConnectDesktop(place.socket) else reason {
+        return .Err(reason)
+    }
+    var desktop = connected
+    if !desktop.CanCapture() {
+        desktop.Close()
+        return .Err("the desktop does not allow capture")
+    }
+    const hardware = match hardwareOf(line) {
+        Some(found): found
+        None: {
+            desktop.Close()
+            return .Err("no H.264 encoder")
+        }
+    }
+    .Ok(own screenFeed {
+        desktop = desktop
+        hardware = hardware
+        coder = .None
+        coderOpen = false
+        device = deviceOf(line)
+        width = 0
+        height = 0
+        capturing = false
+        keyPending = true
+    })
+}
+
+// Returns the codec line, best first, that codes H.264.
+fn h264Codec(codecs texts.List) Option<String> {
+    var index = 0
+    while index < codecs.Len() {
+        const line = codecs.At(index)
+        index += 1
+        match gpuNodeOf(line) {
+            Some(node): {
+                return .Some(text.Copy(line))
+            }
+            None: {}
+        }
+        match v4l2.ParseCodec(line) {
+            Some(codec): {
+                if codec.Format == vaapi.H264() return .Some(text.Copy(line))
+            }
+            None: {}
+        }
+    }
+    .None
+}

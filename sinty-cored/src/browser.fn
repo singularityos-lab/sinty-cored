@@ -6,8 +6,6 @@ import std.bytes
 import std.text
 import std.time
 import texts
-import v4l2
-import vaapi
 import webrtc
 import websocket
 
@@ -135,32 +133,16 @@ fn joinAddress(host String, port u64) String {
     host + ":" + number
 }
 
-// Returns the codec line, best first, that codes H.264.
-fn h264Codec(codecs texts.List) Option<String> {
-    var index = 0
-    while index < codecs.Len() {
-        const line = codecs.At(index)
-        index += 1
-        match gpuNodeOf(line) {
-            Some(node): {
-                return .Some(text.Copy(line))
-            }
-            None: {}
-        }
-        match v4l2.ParseCodec(line) {
-            Some(codec): {
-                if codec.Format == vaapi.H264() return .Some(text.Copy(line))
-            }
-            None: {}
-        }
-    }
-    .None
-}
-
 // Runs the helper of a browser on the network asking for the screen:
 // the page, then a WebSocket that takes the code and the offer, then the
 // stream over WebRTC.
-fn runBrowser(&given orders, code String, head String, place sessionPlace) i32 {
+fn runBrowser(
+    &given orders,
+    code String,
+    head String,
+    place sessionPlace,
+    stream streamGrant
+) i32 {
     // Without non-blocking input the helper would wait on the daemon.
     discard linux.DoNotWait(0)
     const poller = linux.NewPoller() else {
@@ -199,6 +181,17 @@ fn runBrowser(&given orders, code String, head String, place sessionPlace) i32 {
     }
     const headText = texts.Lossy(headBytes)
     const request = websocket.ReadRequest(headText) else {
+        return 0
+    }
+    if stream.token != "" && request.Path == StreamPath(stream.token) {
+        if !fromHost(stream.host) {
+            reply(httpResponse("403 Forbidden", "text/plain", ""))
+            return 0
+        }
+        return runStream(&given, request.Method, place)
+    }
+    if code == "-" {
+        reply(NotShowingResponse())
         return 0
     }
     if request.Method != "GET" {
@@ -366,30 +359,12 @@ fn serveBrowser(
     offer String,
     place sessionPlace
 ) i32 {
-    const line = match h264Codec(place.codecs) {
-        Some(found): found
-        None: {
-            return unavailable($link, "no H.264 encoder")
-        }
-    }
-    if place.socket == "" return unavailable($link, core.NoDesktop())
-    const connected = core.ConnectDesktop(place.socket) else reason {
+    const fed = openFeed(place) else reason {
         return unavailable($link, reason)
     }
-    var desktop = connected
-    if !desktop.CanCapture() {
-        desktop.Close()
-        return unavailable($link, "the desktop does not allow capture")
-    }
-    const hardware = match hardwareOf(line) {
-        Some(found): found
-        None: {
-            desktop.Close()
-            return unavailable($link, "no H.264 encoder")
-        }
-    }
+    var feed = fed
     const opened = openMedia(offer) else reason {
-        desktop.Close()
+        feed.Close()
         return unavailable($link, reason)
     }
     const mediaPort {
@@ -400,17 +375,9 @@ fn serveBrowser(
     } = opened
     var shown = own browserShow {
         link = link
-        desktop = desktop
+        feed = feed
         peer = madePeer
         media = mediaDescriptor
-        hardware = hardware
-        coder = .None
-        coderOpen = false
-        device = deviceOf(line)
-        width = 0
-        height = 0
-        capturing = false
-        keyPending = true
         said = false
         remote = remote
         deadline = nowMilliseconds() + browserConnecting()
@@ -443,8 +410,8 @@ fn openMedia(offer String) Result<own mediaPort, String> {
         Err(error): ""
     }
     const host = hostIn(local)
-    const bound = linux.BindInternet(joinAddress(host, 0)) else error {
-        return .Err("listen udp: " + linux.Describe(error))
+    const bound = bindMedia(host) else reason {
+        return .Err(reason)
     }
     const where = linux.LocalAddress(bound) else error {
         linux.CloseDescriptor(bound)
@@ -464,20 +431,31 @@ fn openMedia(offer String) Result<own mediaPort, String> {
     })
 }
 
+// Binds the first free port of the range the firewall leaves open for
+// browsers' streams.
+fn bindMedia(host String) Result<i32, String> {
+    var port = core.FirstMediaPort()
+    var last = "no port"
+    while port <= core.LastMediaPort() {
+        match linux.BindInternet(joinAddress(host, port)) {
+            Ok(found): {
+                return .Ok(found)
+            }
+            Err(error): {
+                last = linux.Describe(error)
+            }
+        }
+        port += 1
+    }
+    .Err("listen udp: " + last)
+}
+
 // Shows the desktop to one browser.
 struct browserShow {
     link own browserLink
-    desktop own core.WaylandDesktop
+    feed own screenFeed
     peer own webrtc.Peer
     media i32
-    hardware own core.StreamHardware
-    coder Option<own core.StreamCoder>
-    coderOpen bool
-    device String
-    width u32
-    height u32
-    capturing bool
-    keyPending bool
     said bool
     remote String
     deadline u64
@@ -504,7 +482,7 @@ struct browserShow {
                 return false
             }
         }
-        match poller.Watch(self.desktop.Descriptor(), browserDesktop()) {
+        match poller.Watch(self.feed.desktop.Descriptor(), browserDesktop()) {
             Ok: {}
             Err(error): {
                 return false
@@ -529,7 +507,7 @@ struct browserShow {
                 const code = self.woke(ready.Token, &given)
                 if code >= 0 return code
             }
-            self.desktop.Expire(nowMilliseconds())
+            self.feed.desktop.Expire(nowMilliseconds())
             if !self.captured() return 1
             self.timers()
         }
@@ -550,7 +528,7 @@ struct browserShow {
             self.readMedia()
         }
         if token != browserDesktop() return 0 - 1
-        match self.desktop.Dispatch() {
+        match self.feed.desktop.Dispatch() {
             Ok: {}
             Err(reason): {
                 note("desktop: " + reason)
@@ -564,7 +542,7 @@ struct browserShow {
     fn waitFor(&self) i64 {
         const now = nowMilliseconds()
         var soonest = now + browserReport()
-        match self.desktop.CaptureDeadline() {
+        match self.feed.desktop.CaptureDeadline() {
             Some(at): {
                 soonest = earlier(soonest, at)
             }
@@ -586,8 +564,8 @@ struct browserShow {
         self.lastCheck = nowMilliseconds()
         self.checks = self.peer.Checks()
         say("open browser " + core.HexOf(self.remote) + " 0")
-        if self.device != "" {
-            say("encoder " + core.HexOf(self.device))
+        if self.feed.device != "" {
+            say("encoder " + core.HexOf(self.feed.device))
         }
     }
 
@@ -651,15 +629,8 @@ struct browserShow {
     // Starts the next capture: at once when the browser needs a key
     // frame, otherwise when the screen changes.
     fn grab(&self) void {
-        if self.capturing return
-        if self.peer.KeyFrameWanted() {
-            self.keyPending = true
-        }
-        const onDamage = !self.keyPending
-        match self.desktop.StartCapture(true, onDamage) {
-            Ok: {
-                self.capturing = true
-            }
+        match self.feed.Grab(self.peer.KeyFrameWanted(), false) {
+            Ok: {}
             Err(reason): {
                 note("capture: " + reason)
                 self.ended = true
@@ -669,29 +640,16 @@ struct browserShow {
 
     // Codes and sends the frame a capture gave; false when it failed.
     fn captured(&self) bool {
-        const taken = match self.desktop.TakeCaptured() {
-            Some(found): found
-            None: {
-                return true
-            }
-        }
-        self.capturing = false
-        var done = taken
-        if done.Failure != "" {
-            note("capture: " + done.Failure)
-            return false
-        }
-        const frame = match done.TakeFrame() {
-            Some(found): found
-            None: {
-                return true
-            }
-        }
-        const coded = self.code(frame.Width, frame.Height, frame.Stride, frame.Pixels) else reason {
+        const taken = self.feed.TakeCoded() else reason {
             note("frame: " + reason)
             return false
         }
-        if byteCount(coded) == 0 return true
+        const coded = match taken {
+            Some(found): found
+            None: {
+                return true
+            }
+        }
         const datagrams = self.peer.Send(coded, timestamp90k()) else reason {
             note("frame: " + reason)
             return false
@@ -707,56 +665,8 @@ struct browserShow {
         true
     }
 
-    fn code(
-        &self,
-        width u32,
-        height u32,
-        stride u64,
-        pixels bytes.Bytes
-    ) Result<own bytes.Bytes, String> {
-        if !self.coderOpen || width != self.width || height != self.height {
-            self.closeCoder()
-            const made = self.hardware.Open(width, height) else reason {
-                return .Err(reason)
-            }
-            self.coder = .Some(made)
-            self.coderOpen = true
-            self.width = width
-            self.height = height
-            self.keyPending = false
-        }
-        var held = replace self.coder with .None
-        const result = match held {
-            Some(found): {
-                var coder = found
-                if self.keyPending {
-                    coder.KeyFrame()
-                    self.keyPending = false
-                }
-                const coded = coder.Encode(pixels, stride)
-                self.coder = .Some(coder)
-                coded
-            }
-            None: .Err("no coder")
-        }
-        result
-    }
-
-    fn closeCoder(&self) void {
-        self.coderOpen = false
-        const gone = replace self.coder with .None
-        match gone {
-            Some(found): {
-                var closing = found
-                closing.Close()
-            }
-            None: {}
-        }
-    }
-
     fn close(&self) void {
-        self.closeCoder()
-        self.desktop.Close()
+        self.feed.Close()
         linux.CloseDescriptor(self.media)
     }
 }
