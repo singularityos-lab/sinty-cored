@@ -348,6 +348,9 @@ struct edges {
             return
         }
         device.reportedProgress = progress
+        if device.live() {
+            self.emitPressing(&device, fraction, progress)
+        }
         const value = match i32.From(reals.Whole(progress * 1000.0)) {
             Ok(found): found
             Err(error): 0
@@ -365,6 +368,26 @@ struct edges {
             Y = 0
         })
         self.send(&device, $events)
+    }
+
+    // Tells the desktop how hard the pointer pushes toward a device.
+    fn emitPressing(&self, &device placed, fraction f64, progress f64) void {
+        var writer = gojson.NewWriter()
+        writer.Open()
+        writer.Key("event")
+        writer.Text("pressing")
+        writer.Key("id")
+        writer.Text(device.id)
+        writer.Key("output")
+        writer.Text(device.output)
+        writer.Key("side")
+        writer.Text(core.SideName(sideNumber(device.side)))
+        writer.Key("position")
+        writer.Raw(reals.Shortest(reals.Clamped(fraction, 0.0, 1.0)))
+        writer.Key("progress")
+        writer.Raw(reals.Shortest(reals.Clamped(progress, 0.0, 1.0)))
+        writer.Close()
+        self.emitted(writer)
     }
 
     // Shares the clipboard with a device once per change.
