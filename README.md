@@ -54,6 +54,11 @@ so a laptop or a phone can be the screen of another Sinty device.
   path only that renderer may fetch. A Cast device gets the mirroring
   application started over TLS on its port 8009, and the desktop as an
   encrypted H.264 Cast stream over RTP to the UDP port it answers with.
+  The search also asks `sinty-nmd` for Wi-Fi Direct peers that advertise a
+  Wi-Fi Display receiver. Showing on one forms a Wi-Fi Direct group with it,
+  waits on TCP port 7236 for the session it opens, settles a mode and
+  profile with it over RTSP, and sends the desktop scaled to that mode as an
+  MPEG transport stream over RTP. The group ends with the session.
 - **Power.** While a screen is showing the desktop the Core tells
   `sinty-powerd` it is streaming, and which encoder device it uses.
 
@@ -92,7 +97,7 @@ allowed to root and to the person signed in on the Core.
 | `Renderers` | property `a(ss)` | Renderers the last search found: location, name. |
 | `Searching` | property `b` | |
 | `RendererShowing` | property `s` | Location of the renderer showing the desktop. |
-| `FindRenderers()` | | Searches for three seconds. |
+| `FindRenderers()` | | Searches for three seconds, twelve for Wi-Fi Display receivers. |
 | `ShowOnRenderer(location)` | in `s` | Takes a location from `Renderers`. |
 | `StopRenderer()` | | |
 | `RendererFailed(reason)` | signal | |
@@ -104,7 +109,8 @@ Errors are `dev.sinty.Core1.Error.` followed by `NotAllowed`, `NotPairing`,
 Screens and browsers connect on TCP port 7412 and look for the Core on UDP
 port 7413. Renderer searches, SSDP and mDNS alike, answer on UDP port 7414,
 and browser media uses UDP ports 7415 to 7422; `sinty-firewalld` opens all
-of them. Cast feedback returns to the port the stream leaves from.
+of them, and TCP port 7236 for Wi-Fi Display sessions. Cast feedback returns
+to the port the stream leaves from.
 
 ## Building
 

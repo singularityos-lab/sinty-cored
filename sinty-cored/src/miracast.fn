@@ -1,0 +1,940 @@
+package sinty.cored
+
+import busservice
+import dbus
+import linux
+import mpegts
+import rtp
+import sinty.core
+import std.bytes
+import std.text
+import texts
+import wfd
+
+// Returns the prefix of the location of a Wi-Fi Display receiver; the
+// rest is its Wi-Fi Direct device address.
+fn WfdPrefix() String {
+    "wfd:"
+}
+
+// Tells whether a renderer location names a Wi-Fi Display receiver.
+fn IsWfdLocation(location String) bool {
+    text.StartsWith(location, WfdPrefix())
+}
+
+fn nmName() String {
+    "org.freedesktop.NetworkManager"
+}
+
+fn nmPath() String {
+    "/org/freedesktop/NetworkManager"
+}
+
+fn nmDevice() String {
+    "org.freedesktop.NetworkManager.Device"
+}
+
+fn nmDirect() String {
+    "org.freedesktop.NetworkManager.Device.WifiP2P"
+}
+
+fn nmPeer() String {
+    "org.freedesktop.NetworkManager.WifiP2PPeer"
+}
+
+fn nmActive() String {
+    "org.freedesktop.NetworkManager.Connection.Active"
+}
+
+fn nmAddresses() String {
+    "org.freedesktop.NetworkManager.IP4Config"
+}
+
+// Holds how long a search looks for displays over Wi-Fi Direct and how
+// often it reads the peers found.
+fn directSearchTime() u64 {
+    12000
+}
+
+fn directPeersEvery() u64 {
+    1000
+}
+
+// Holds how long a Wi-Fi Direct group takes to form, how long the display
+// takes to connect once it has, and how long it has to end the session.
+fn directGroupTime() u64 {
+    45000
+}
+
+fn directConnectTime() u64 {
+    30000
+}
+
+fn directLeaveTime() u64 {
+    3000
+}
+
+// Holds how often the session is kept alive and how far behind its clock
+// reference a frame is shown, in 90 kHz ticks.
+fn wfdKeepAliveEvery() u64 {
+    20000
+}
+
+fn wfdDelay() u64 {
+    9000
+}
+
+// Tokens the display helper watches its descriptors under, past the ones
+// every renderer helper uses.
+fn wfdControlToken() u64 {
+    4
+}
+
+fn wfdListenToken() u64 {
+    5
+}
+
+// The display service the source tells the display about: a source
+// available for a session, on TCP 7236, up to 200 Mbit/s.
+fn sourceDisplayInfo() String {
+    "000006001c4400c8"
+}
+
+fn nmCall(path String, interface String, member String) own dbus.Message {
+    dbus.NewMethodCall(nmName(), path, interface, member)
+}
+
+// A property's value with the decoder placed on it.
+struct propertyValue {
+    reader own dbus.Decoder
+    signature String
+}
+
+fn property(
+    &bus busservice.Bus,
+    path String,
+    interface String,
+    name String
+) Result<own propertyValue, String> {
+    var call = nmCall(path, "org.freedesktop.DBus.Properties", "Get")
+    if !withTexts(&call, interface, name, "") return .Err("out of memory")
+    const reply = called(&bus, $call) else reason {
+        return .Err(reason)
+    }
+    const opened = reply.Arguments()
+    var reader = match opened {
+        Some(decoder): decoder
+        None: {
+            return .Err("an empty property")
+        }
+    }
+    const signature = reader.Signature()
+    .Ok(own propertyValue { reader = reader signature = signature })
+}
+
+fn textProperty(
+    &bus busservice.Bus,
+    path String,
+    interface String,
+    name String
+) String {
+    const found = property(&bus, path, interface, name) else reason {
+        return ""
+    }
+    var value = found
+    if value.signature == "o" return value.reader.ObjectPath()
+    if value.signature != "s" return ""
+    value.reader.String()
+}
+
+fn numberProperty(
+    &bus busservice.Bus,
+    path String,
+    interface String,
+    name String
+) Result<u64, String> {
+    const found = property(&bus, path, interface, name) else reason {
+        return .Err(reason)
+    }
+    var value = found
+    if value.signature != "u" return .Err("dbus.Store: type mismatch")
+    .Ok(u64.From(value.reader.Uint32()))
+}
+
+fn pathsProperty(
+    &bus busservice.Bus,
+    path String,
+    interface String,
+    name String
+) texts.List {
+    var out = texts.NewList()
+    const found = property(&bus, path, interface, name) else reason {
+        return out
+    }
+    var value = found
+    if value.signature != "ao" return out
+    const end = value.reader.BeginArray(4)
+    while value.reader.More(end) {
+        out.Append(value.reader.ObjectPath())
+    }
+    out
+}
+
+fn bytesProperty(
+    &bus busservice.Bus,
+    path String,
+    interface String,
+    name String
+) own bytes.Bytes {
+    const found = property(&bus, path, interface, name) else reason {
+        return core.TextBytes("")
+    }
+    var value = found
+    if value.signature != "ay" return core.TextBytes("")
+    var digits = ""
+    const end = value.reader.BeginArray(1)
+    while value.reader.More(end) {
+        const byte = u64.From(value.reader.Byte())
+        digits += texts.FormatUnsigned(byte / 16, 16) +
+            texts.FormatUnsigned(byte % 16, 16)
+    }
+    core.UnhexBytes(digits)
+}
+
+// Finds the Wi-Fi Direct device of the network manager.
+fn directDevice(&bus busservice.Bus) Result<String, String> {
+    const reply = called(&bus, nmCall(nmPath(), nmName(), "GetDevices")) else reason {
+        return .Err(reason)
+    }
+    if reply.Signature != "ao" return .Err("dbus.Store: type mismatch")
+    const opened = reply.Arguments()
+    var reader = match opened {
+        Some(decoder): decoder
+        None: {
+            return .Err("dbus.Store: type mismatch")
+        }
+    }
+    var paths = texts.NewList()
+    const end = reader.BeginArray(4)
+    while reader.More(end) {
+        paths.Append(reader.ObjectPath())
+    }
+    var index = 0
+    while index < paths.Len() {
+        const path = paths.At(index)
+        index += 1
+        match numberProperty(&bus, path, nmDevice(), "DeviceType") {
+            Ok(kind): {
+                if kind == 30 return .Ok(text.Copy(path))
+            }
+            Err(reason): {}
+        }
+    }
+    .Err("no Wi-Fi Direct device")
+}
+
+fn findPeers(&bus busservice.Bus, device String) Result<void, String> {
+    var call = nmCall(device, nmDirect(), "StartFind")
+    const created = dbus.NewEncoder()
+    var body = match created {
+        Some(encoder): encoder
+        None: {
+            return .Err("out of memory")
+        }
+    }
+    const options = body.BeginArray(8)
+    body.BeginStruct()
+    body.String("timeout")
+    body.Variant("i")
+    body.Int32(30)
+    body.EndArray(options)
+    if !call.SetArguments("a{sv}", $body) return .Err("out of memory")
+    const reply = called(&bus, $call) else reason {
+        return .Err(reason)
+    }
+    .Ok
+}
+
+fn stopFinding(&bus busservice.Bus, device String) void {
+    // The search ends by itself when its time runs out.
+    discard called(&bus, nmCall(device, nmDirect(), "StopFind"))
+}
+
+// Tells whether the Wi-Fi Display information elements of a peer name a
+// display that takes a session now.
+fn displaySink(elements bytes.Bytes) bool {
+    const size = byteCount(elements)
+    var at u64 = 0
+    while at + 3 <= size {
+        const id = byteIn(elements, at)
+        const length = byteIn(elements, at + 1) * 256 + byteIn(elements, at + 2)
+        if id == 0 && length >= 2 && at + 5 <= size {
+            const info = byteIn(elements, at + 3) * 256 + byteIn(elements, at + 4)
+            const role = info & 3
+            const available = (info / 16) & 3
+            return (role == 1 || role == 3) && available == 1
+        }
+        at += 3 + length
+    }
+    false
+}
+
+// Looks for displays in Wi-Fi Direct range and prints each one found:
+// `renderer <location> <name>` in hex.
+fn runDisplaySearch() i32 {
+    const connected = busservice.ConnectSystem() else error {
+        return 0
+    }
+    var bus = connected
+    const found = directDevice(&bus) else reason {
+        bus.Close()
+        return 0
+    }
+    const device = text.Copy(found)
+    match findPeers(&bus, device) {
+        Ok: {}
+        Err(reason): {
+            note("display search: " + reason)
+            bus.Close()
+            return 0
+        }
+    }
+    const poller = linux.NewPoller() else {
+        stopFinding(&bus, device)
+        bus.Close()
+        return 1
+    }
+    var seen = texts.NewList()
+    const until = nowMilliseconds() + directSearchTime()
+    while true {
+        announceDisplays(&bus, device, &seen)
+        if nowMilliseconds() >= until break
+        const wake = earlier(until, nowMilliseconds() + directPeersEvery())
+        const ready = poller.Wait(leftMilliseconds(wake)) else {
+            break
+        }
+    }
+    stopFinding(&bus, device)
+    bus.Close()
+    0
+}
+
+fn announceDisplays(
+    &bus busservice.Bus,
+    device String,
+    &seen texts.List
+) void {
+    const peers = pathsProperty(&bus, device, nmDirect(), "Peers")
+    var index = 0
+    while index < peers.Len() {
+        const peer = peers.At(index)
+        index += 1
+        const elements = bytesProperty(&bus, peer, nmPeer(), "WfdIEs")
+        if !displaySink(elements) continue
+        const address = texts.Lower(textProperty(&bus, peer, nmPeer(), "HwAddress"))
+        if address == "" continue
+        const location = WfdPrefix() + address
+        if seen.Contains(location) continue
+        seen.Append(text.Copy(location))
+        var name = textProperty(&bus, peer, nmPeer(), "Name")
+        if name == "" {
+            name = address
+        }
+        say("renderer " + core.HexOf(location) + " " + core.HexOf(name))
+    }
+}
+
+fn textEntry(&body dbus.Encoder, key String, value String) void {
+    body.BeginStruct()
+    body.String(key)
+    body.Variant("s")
+    body.String(value)
+}
+
+// Asks the network manager for a Wi-Fi Direct group with the display at
+// `address`, offering this machine as a source; returns the active
+// connection.
+fn joinDisplay(
+    &bus busservice.Bus,
+    device String,
+    address String
+) Result<String, String> {
+    var call = nmCall(nmPath(), nmName(), "AddAndActivateConnection")
+    const created = dbus.NewEncoder()
+    var body = match created {
+        Some(encoder): encoder
+        None: {
+            return .Err("out of memory")
+        }
+    }
+    const settings = body.BeginArray(8)
+    body.BeginStruct()
+    body.String("connection")
+    const connection = body.BeginArray(8)
+    textEntry(&body, "type", "wifi-p2p")
+    textEntry(&body, "id", "Screen on " + address)
+    body.EndArray(connection)
+    body.BeginStruct()
+    body.String("wifi-p2p")
+    const direct = body.BeginArray(8)
+    textEntry(&body, "peer", address)
+    body.BeginStruct()
+    body.String("wfd-ies")
+    body.Variant("ay")
+    const elements = body.BeginArray(1)
+    const info = core.UnhexBytes(sourceDisplayInfo())
+    var at u64 = 0
+    while at < byteCount(info) {
+        const value = u8.From(byteIn(info, at)) else {
+            return .Err("a bad display service")
+        }
+        body.Byte(value)
+        at += 1
+    }
+    body.EndArray(elements)
+    body.EndArray(direct)
+    body.EndArray(settings)
+    body.ObjectPath(device)
+    body.ObjectPath("/")
+    if !call.SetArguments("a{sa{sv}}oo", $body) return .Err("out of memory")
+    const reply = called(&bus, $call) else reason {
+        return .Err(reason)
+    }
+    if reply.Signature != "oo" return .Err("dbus.Store: type mismatch")
+    const opened = reply.Arguments()
+    var reader = match opened {
+        Some(decoder): decoder
+        None: {
+            return .Err("dbus.Store: type mismatch")
+        }
+    }
+    // The saved settings go with the connection; only the active one counts.
+    discard reader.ObjectPath()
+    .Ok(reader.ObjectPath())
+}
+
+fn leaveDisplay(&bus busservice.Bus, active String) void {
+    var call = nmCall(nmPath(), nmName(), "DeactivateConnection")
+    const created = dbus.NewEncoder()
+    var body = match created {
+        Some(encoder): encoder
+        None: {
+            return
+        }
+    }
+    body.ObjectPath(active)
+    if !call.SetArguments("o", $body) return
+    match called(&bus, $call) {
+        Ok(reply): {}
+        Err(reason): note("display: " + reason)
+    }
+}
+
+// Waits for the group to form; fails with nothing when the daemon stopped
+// the helper first.
+fn awaitGroup(
+    poller linux.Poller,
+    &given orders,
+    &bus busservice.Bus,
+    active String
+) Result<void, String> {
+    const until = nowMilliseconds() + directGroupTime()
+    while nowMilliseconds() < until {
+        const state = numberProperty(&bus, active, nmActive(), "State") else reason {
+            return .Err("the display refused the connection")
+        }
+        if state == 2 return .Ok
+        if state >= 3 return .Err("the display refused the connection")
+        const ready = poller.Wait(300) else {
+            return .Err("the wait failed")
+        }
+        if ready.TimedOut continue
+        given.Read()
+        if stopOrdered(&given) || given.ended return .Err("")
+    }
+    .Err("the display did not connect")
+}
+
+// Returns this machine's address in the group the device formed.
+fn groupAddress(&bus busservice.Bus, device String) String {
+    const config = textProperty(&bus, device, nmDevice(), "Ip4Config")
+    if config == "" || config == "/" return ""
+    const found = property(&bus, config, nmAddresses(), "AddressData") else reason {
+        return ""
+    }
+    var value = found
+    if value.signature != "aa{sv}" return ""
+    const all = value.reader.BeginArray(4)
+    while value.reader.More(all) {
+        const entries = value.reader.BeginArray(8)
+        while value.reader.More(entries) {
+            value.reader.BeginStruct()
+            const key = value.reader.String()
+            const kind = value.reader.Signature()
+            if key == "address" && kind == "s" return value.reader.String()
+            value.reader.Skip(kind)
+        }
+    }
+    ""
+}
+
+// Waits for the display to open the session's TCP connection.
+fn awaitDisplay(
+    poller linux.Poller,
+    &given orders,
+    host String
+) Result<i32, String> {
+    const listener = linux.ListenInternet(joinAddress(host, wfd.ControlPort())) else error {
+        return .Err(linux.Describe(error))
+    }
+    match poller.Watch(listener, wfdListenToken()) {
+        Ok: {}
+        Err(error): {
+            linux.CloseDescriptor(listener)
+            return .Err(linux.Describe(error))
+        }
+    }
+    const outcome = acceptDisplay(poller, &given, listener)
+    // The listener closes next, watched or not.
+    discard poller.Forget(listener)
+    linux.CloseDescriptor(listener)
+    outcome
+}
+
+fn acceptDisplay(
+    poller linux.Poller,
+    &given orders,
+    listener i32
+) Result<i32, String> {
+    const until = nowMilliseconds() + directConnectTime()
+    while nowMilliseconds() < until {
+        const ready = poller.Wait(leftMilliseconds(until)) else {
+            break
+        }
+        if ready.TimedOut continue
+        if ready.Token == rendererOrders() {
+            given.Read()
+            if stopOrdered(&given) || given.ended return .Err("")
+            continue
+        }
+        if ready.Token != wfdListenToken() continue
+        match linux.Accept(listener) {
+            Ok(accepted): {
+                return .Ok(accepted.Descriptor)
+            }
+            Err(error): {}
+        }
+    }
+    .Err("the display did not connect")
+}
+
+// Shows the desktop on a Wi-Fi Display receiver: forms a Wi-Fi Direct
+// group with it, leads the session it opens and sends it the screen.
+fn runMiracast(&given orders, location String, place sessionPlace) i32 {
+    // Without non-blocking input the helper would wait on the daemon.
+    discard linux.DoNotWait(0)
+    const address = text.Copy(texts.Cut(location, WfdPrefix()).After)
+    const poller = linux.NewPoller() else {
+        return failedRenderer("no poller")
+    }
+    match poller.Watch(0, rendererOrders()) {
+        Ok: {}
+        Err(error): {
+            return failedRenderer(linux.Describe(error))
+        }
+    }
+    const connected = busservice.ConnectSystem() else error {
+        return failedRenderer(busservice.Describe(error))
+    }
+    var bus = connected
+    const code = directSession(poller, &given, &bus, address, place)
+    bus.Close()
+    code
+}
+
+fn directSession(
+    poller linux.Poller,
+    &given orders,
+    &bus busservice.Bus,
+    address String,
+    place sessionPlace
+) i32 {
+    const found = directDevice(&bus) else reason {
+        return failedRenderer(reason)
+    }
+    const device = text.Copy(found)
+    const joined = joinDisplay(&bus, device, address) else reason {
+        return failedRenderer(reason)
+    }
+    const active = text.Copy(joined)
+    const code = groupSession(poller, &given, &bus, device, active, place)
+    leaveDisplay(&bus, active)
+    code
+}
+
+fn groupSession(
+    poller linux.Poller,
+    &given orders,
+    &bus busservice.Bus,
+    device String,
+    active String,
+    place sessionPlace
+) i32 {
+    match awaitGroup(poller, &given, &bus, active) {
+        Ok: {}
+        Err(reason): {
+            if reason == "" return 0
+            return failedRenderer(reason)
+        }
+    }
+    const host = groupAddress(&bus, device)
+    if host == "" return failedRenderer("the group gave no address")
+    const accepted = awaitDisplay(poller, &given, host) else reason {
+        if reason == "" return 0
+        return failedRenderer(reason)
+    }
+    const control = accepted
+    const code = displayStream(poller, &given, control, host, place)
+    linux.CloseDescriptor(control)
+    code
+}
+
+fn displayStream(
+    poller linux.Poller,
+    &given orders,
+    control i32,
+    host String,
+    place sessionPlace
+) i32 {
+    const remote = linux.RemoteAddress(control) else error {
+        return failedRenderer(linux.Describe(error))
+    }
+    const display = hostIn(remote)
+    const opened = openFeed(place) else reason {
+        return failedRenderer(reason)
+    }
+    var fed = opened
+    if fed.device != "" {
+        say("encoder " + core.HexOf(fed.device))
+    }
+    match firstFrame(poller, &fed) {
+        Ok: {}
+        Err(reason): {
+            fed.Close()
+            return failedRenderer(reason)
+        }
+    }
+    const bound = linux.BindInternet("0.0.0.0:0") else error {
+        fed.Close()
+        return failedRenderer(linux.Describe(error))
+    }
+    const local = linux.LocalAddress(bound) else error {
+        fed.Close()
+        linux.CloseDescriptor(bound)
+        return failedRenderer(linux.Describe(error))
+    }
+    const port = splitAddress(local).port
+    const session = newStreamToken()
+    const made = rtp.NewPacketizer(33, sessionSource(session), 0, 1472) else reason {
+        fed.Close()
+        linux.CloseDescriptor(bound)
+        return failedRenderer(reason)
+    }
+    const width = u64.From(fed.width)
+    const height = u64.From(fed.height)
+    var shown = own wfdStream {
+        source = wfd.NewSource(host, width, height, port, texts.Slice(session, 0, 8))
+        feed = fed
+        control = control
+        media = bound
+        display = text.Copy(display)
+        target = ""
+        muxer = mpegts.NewMuxer(wfdDelay())
+        packets = made
+        lastFrame = 0
+        lastAlive = nowMilliseconds()
+        leaving = 0
+        keyWanted = true
+        said = false
+        ended = false
+        failure = ""
+    }
+    const code = shown.Run(poller, &given)
+    shown.feed.Close()
+    linux.CloseDescriptor(shown.media)
+    code
+}
+
+fn sessionSource(session String) u64 {
+    const digits = texts.Slice(session, 0, 8)
+    const parsed = texts.ParseUnsigned(digits, 16, 32) else {
+        return 1
+    }
+    parsed | 1
+}
+
+// Captures one frame so the session knows the size of the picture.
+fn firstFrame(poller linux.Poller, &fed screenFeed) Result<void, String> {
+    const desktop = fed.desktop.Descriptor()
+    match poller.Watch(desktop, rendererDesktop()) {
+        Ok: {}
+        Err(error): {
+            return .Err(linux.Describe(error))
+        }
+    }
+    const until = nowMilliseconds() + rendererRequestTime()
+    while fed.width == 0 {
+        if nowMilliseconds() >= until return .Err("the desktop gave no frame")
+        match fed.Grab(true, true) {
+            Ok: {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        const ready = poller.Wait(100) else {
+            return .Err("the wait failed")
+        }
+        if !ready.TimedOut && ready.Token == rendererDesktop() {
+            match fed.desktop.Dispatch() {
+                Ok: {}
+                Err(reason): {
+                    return .Err(reason)
+                }
+            }
+        }
+        fed.desktop.Expire(nowMilliseconds())
+        match fed.TakeCoded() {
+            Ok(frame): {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+    }
+    .Ok
+}
+
+// Returns the stream the receiver settled on.
+fn chosenShape(chosen wfd.Choice) streamShape {
+    const width = u32.From(chosen.Mode.Width) else {
+        return capturedShape()
+    }
+    const height = u32.From(chosen.Mode.Height) else {
+        return capturedShape()
+    }
+    const rate = u32.From(chosen.Mode.Rate) else {
+        return capturedShape()
+    }
+    streamShape {
+        width = width
+        height = height
+        rate = rate
+        baseline = chosen.Profile == wfd.ConstrainedBaseline()
+    }
+}
+
+// The screen streamed to a Wi-Fi Display receiver over its session.
+struct wfdStream {
+    source own wfd.Source
+    feed own screenFeed
+    control i32
+    media i32
+    display String
+    target String
+    muxer own mpegts.Muxer
+    packets own rtp.Packetizer
+    lastFrame u64
+    lastAlive u64
+    leaving u64
+    keyWanted bool
+    said bool
+    ended bool
+    failure String
+
+    fn Run(&self, poller linux.Poller, &given orders) i32 {
+        match poller.Watch(self.control, wfdControlToken()) {
+            Ok: {}
+            Err(error): {
+                return failedRenderer(linux.Describe(error))
+            }
+        }
+        if !self.write(self.source.Start()) {
+            return failedRenderer("the display left")
+        }
+        while !self.ended {
+            self.grab()
+            const ready = poller.Wait(self.waitFor()) else {
+                return 1
+            }
+            if !ready.TimedOut {
+                if !self.woke(ready, &given) break
+            }
+            self.feed.desktop.Expire(nowMilliseconds())
+            if !self.captured() return 1
+            self.timers()
+        }
+        if self.failure != "" return failedRenderer(self.failure)
+        0
+    }
+
+    fn write(&self, data String) bool {
+        if data == "" return true
+        match linux.WriteAll(self.control, core.TextBytes(data)) {
+            Ok: true
+            Err(error): false
+        }
+    }
+
+    // Handles what woke the helper; false once the session is over.
+    fn woke(&self, ready linux.Ready, &given orders) bool {
+        if ready.Token == rendererOrders() {
+            given.Read()
+            if stopOrdered(&given) || given.ended return self.leave()
+            return true
+        }
+        if ready.Token == wfdControlToken() return self.heard()
+        if ready.Token != rendererDesktop() return true
+        match self.feed.desktop.Dispatch() {
+            Ok: true
+            Err(reason): {
+                note("desktop: " + reason)
+                false
+            }
+        }
+    }
+
+    // Asks the display to end the session; it answers with a teardown.
+    fn leave(&self) bool {
+        if self.leaving > 0 return false
+        self.leaving = nowMilliseconds()
+        self.write(self.source.Teardown())
+    }
+
+    // Reads what the display sent and answers it; false once it left.
+    fn heard(&self) bool {
+        const chunk = linux.ReadSome(self.control, 65536) else {
+            return false
+        }
+        if byteCount(chunk) == 0 return false
+        const reply = self.source.Take(texts.Lossy(chunk)) else reason {
+            if self.leaving == 0 {
+                self.failure = reason
+            }
+            return false
+        }
+        if !self.write(reply) return false
+        if self.source.TakeKeyRequest() {
+            self.keyWanted = true
+        }
+        if self.source.Ended() return false
+        if self.source.Playing() && self.target == "" {
+            match self.feed.Reshape(chosenShape(self.source.Chosen())) {
+                Ok: {}
+                Err(reason): {
+                    self.failure = reason
+                    return false
+                }
+            }
+            self.target = joinAddress(self.display, self.source.ReceiverPort())
+        }
+        true
+    }
+
+    fn waitFor(&self) i64 {
+        const now = nowMilliseconds()
+        var soonest = self.lastAlive + wfdKeepAliveEvery()
+        if self.leaving > 0 {
+            soonest = earlier(soonest, self.leaving + directLeaveTime())
+        }
+        if self.showing() {
+            soonest = earlier(soonest, self.lastFrame + rendererRefresh())
+        }
+        match self.feed.desktop.CaptureDeadline() {
+            Some(at): {
+                soonest = earlier(soonest, at)
+            }
+            None: {}
+        }
+        if soonest <= now return 0
+        const left = i64.From(soonest - now) else {
+            return 1000
+        }
+        left
+    }
+
+    fn showing(self) bool {
+        self.source.Playing() && self.target != "" && self.leaving == 0
+    }
+
+    // Starts the next capture while the display plays: on a change of the
+    // screen, or at once when it waited long enough or wants a key frame.
+    fn grab(&self) void {
+        if !self.showing() return
+        const due = nowMilliseconds() >= self.lastFrame + rendererRefresh()
+        const key = self.keyWanted
+        match self.feed.Grab(key, due || key) {
+            Ok: {}
+            Err(reason): {
+                note("capture: " + reason)
+                self.ended = true
+            }
+        }
+    }
+
+    // Sends the frame the encoder finished, if any; false once the
+    // capture failed.
+    fn captured(&self) bool {
+        const taken = self.feed.TakeCoded() else reason {
+            note("frame: " + reason)
+            return false
+        }
+        const coded = match taken {
+            Some(found): found
+            None: {
+                return true
+            }
+        }
+        if !self.showing() return true
+        if hasIdr(coded) {
+            self.keyWanted = false
+        }
+        self.lastFrame = nowMilliseconds()
+        const now = clock90k()
+        const stream = self.muxer.H264(coded, now)
+        const made = self.packets.Transport(stream, now)
+        const packets = made else reason {
+            note("display frame: " + reason)
+            return true
+        }
+        var index u64 = 0
+        while index < packets.Len() {
+            match packets.At(index) {
+                Ok(packet): {
+                    // A lost packet is mended by the next key frame.
+                    discard linux.SendTo(self.media, self.target, packet)
+                }
+                Err(reason): {}
+            }
+            index += 1
+        }
+        if !self.said {
+            self.said = true
+            say("showing")
+        }
+        true
+    }
+
+    // Keeps the session alive and gives up on a display that does not end
+    // it when asked.
+    fn timers(&self) void {
+        const now = nowMilliseconds()
+        if self.leaving > 0 && now >= self.leaving + directLeaveTime() {
+            self.ended = true
+            return
+        }
+        if now < self.lastAlive + wfdKeepAliveEvery() return
+        self.lastAlive = now
+        if !self.write(self.source.KeepAlive()) {
+            self.ended = true
+        }
+    }
+}

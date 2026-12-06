@@ -17,7 +17,7 @@ package mpegts 0.1.0 sha256:85d1139901787e16fbae0631671a84762bcd51c4373b9e2d0d9c
 package pixels 0.1.2 sha256:b286c9dca93ebf15ab8a9b2d83750b9096a4d03f965a6448ab6ddeec49d89af0 registry foundation
 package protobuf 0.1.0 sha256:4b4a162bc32e34897ff76d2940d583980aee2b2251aa0bf59d207d1d309314db registry foundation
 package reals 0.1.4 sha256:ff4baa3e7e3e3c7e963f0d016fac9bfda77aea7fbc4105cd24ccb1773ed8786c registry foundation
-package rtp 0.1.0 sha256:2086ea0ac3a4255614ad16fe4cc37affbd9b14fae17bca4327aa8eb288daa080 registry foundation
+package rtp 0.1.1 sha256:e9c14701f041311469df1e9474d5ea5b0a100d9faf11a65d529795fb7b44651f registry foundation
 package sinty.core 1.0.0 sha256:7977ff839a3efe34deacab2dabc9c0c32d0e7a2f132c86be064ef7ee462ac0f3 path ../core
 package sintysystem 0.3.0 sha256:c5223f8e0470fae5f52fd1cf6272eaec79cb4f8937881d80deb1ee447457ec4e registry foundation
 package srtp 0.1.0 sha256:efb3e83309d95ef3b54c5e03b8e6bd95e48b6e725c0fe9b3e8f095648dbc993b registry foundation
@@ -28,10 +28,11 @@ package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadcee
 package upnp 0.1.0 sha256:2550e8a2052e027809577aabc719bf700fa93714ef36045c27656c94011d2b17 registry foundation
 package users 0.1.2 sha256:f7665909a37b0e3917282a6523f25e3e45736961b0c508815f2392302fb8b6e5 registry foundation
 package v4l2 0.1.6 sha256:dd62a5fdeb593f4b8b619b4adaeb8d1028f2f2156abddf8c3d371e596142b5c0 registry foundation
-package vaapi 0.1.1 sha256:280d78bb9a8e465533ad4b38fd69a6f6d6c11f6ef429c92ad407774e84b382ae registry foundation
+package vaapi 0.2.1 sha256:00e074c2dde2456d07a441e82a05f66fd2c6e1c278080be6865fc7d91cfb8a66 registry foundation
 package wayland 0.1.3 sha256:8d5a678afca1494bba8cf7734a33ec4a43a7d9f5240501c575d1c81001fe3008 registry foundation
 package webrtc 0.1.0 sha256:03fa2dc6aef6714a180a543bb630bb9a88c9ed4a867c6ba4dc75b1ae2cadff9e registry foundation
 package websocket 0.1.0 sha256:c7465801d43d099def3a1a319e40676b9b8af9c7301277ee403d94d63db45860 registry foundation
+package wfd 0.1.0 sha256:e018c84799f5cde739a0d7e32d5364ba510da07013ce5eb617c5e312e091a70b registry foundation
 package wpactl 0.1.2 sha256:fa801656fdacf36c463e83c32fc53e8b60e494cfef3b64f1f6b47981880a02d5 registry foundation
 package xml 0.1.0 sha256:1422e0ddb2ab93cb6401043f2721a8b469820cde75a13f132e8fefa0cfa1e640 registry foundation
 edge busservice dbus
@@ -81,6 +82,7 @@ edge sinty.cored linux
 edge sinty.cored mdns
 edge sinty.cored mpegts
 edge sinty.cored reals
+edge sinty.cored rtp
 edge sinty.cored sinty.core
 edge sinty.cored sintysystem
 edge sinty.cored sysfiles
@@ -91,6 +93,7 @@ edge sinty.cored v4l2
 edge sinty.cored vaapi
 edge sinty.cored webrtc
 edge sinty.cored websocket
+edge sinty.cored wfd
 edge sintysystem crypto
 edge sintysystem gofiles
 edge sintysystem linux
@@ -120,6 +123,7 @@ edge webrtc stun
 edge webrtc texts
 edge websocket crypto
 edge websocket texts
+edge wfd texts
 edge wpactl linux
 edge wpactl texts
 edge xml texts

@@ -12,6 +12,7 @@ import vaapi
 struct screenFeed {
     desktop own core.WaylandDesktop
     hardware own core.StreamHardware
+    line String
     coder Option<own core.StreamCoder>
     coderOpen bool
     device String
@@ -101,6 +102,26 @@ struct screenFeed {
         result
     }
 
+    // Codes the frames from now on as `shape` asks. Only a GPU scales and
+    // codes Constrained Baseline; another encoder takes a shape only when
+    // it is the size the desktop is captured at.
+    fn Reshape(&self, shape streamShape) Result<void, String> {
+        match gpuNodeOf(self.line) {
+            Some(node): {
+                self.closeCoder()
+                const codec = own gpuCodec { node = node shape = shape }
+                // The codec it replaces holds no open encoder.
+                discard replace self.hardware with codec
+                self.keyPending = true
+                return .Ok
+            }
+            None: {}
+        }
+        if shape.baseline return .Err("the encoder codes no Constrained Baseline")
+        if shape.width == self.width && shape.height == self.height return .Ok
+        .Err("the encoder cannot scale the desktop")
+    }
+
     fn closeCoder(&self) void {
         self.coderOpen = false
         const gone = replace self.coder with .None
@@ -146,6 +167,7 @@ fn openFeed(place sessionPlace) Result<own screenFeed, String> {
     .Ok(own screenFeed {
         desktop = desktop
         hardware = hardware
+        line = text.Copy(line)
         coder = .None
         coderOpen = false
         device = deviceOf(line)

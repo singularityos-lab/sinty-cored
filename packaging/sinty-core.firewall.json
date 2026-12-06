@@ -1,1 +1,1 @@
-{"label": "Sinty Core", "ports": "7412/tcp,7413-7422/udp"}
+{"label": "Sinty Core", "ports": "7236/tcp,7412/tcp,7413-7422/udp"}

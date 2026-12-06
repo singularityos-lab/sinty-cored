@@ -101,6 +101,7 @@ struct Daemon {
     browserUntil u64
     browserMisses u64
     rendererSearching bool
+    rendererSearches u64
     rendererLocations texts.List
     rendererShowings texts.List
     rendererToken String
@@ -668,6 +669,7 @@ fn newDaemon(
         browserUntil = 0
         browserMisses = 0
         rendererSearching = false
+        rendererSearches = 0
         rendererLocations = texts.NewList()
         rendererShowings = texts.NewList()
         rendererToken = ""

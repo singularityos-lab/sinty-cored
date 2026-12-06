@@ -55,3 +55,15 @@ test "the NTP clock counts from 1900 with a fraction" {
     const seconds = first >> 32
     expect(seconds > ntpEpoch() + 1700000000)
 }
+
+test "a display that takes a session is told from other Wi-Fi Direct peers" {
+    expect(displaySink(core.UnhexBytes("000006001100000032")))
+    expect(displaySink(core.UnhexBytes("000006001301c4400032")))
+    expect(!displaySink(core.UnhexBytes("000006001000000032")))
+    expect(!displaySink(core.UnhexBytes("000006000100000032")))
+    expect(displaySink(core.UnhexBytes("0100020000000006001100000032")))
+    expect(!displaySink(core.UnhexBytes("")))
+    expect(!displaySink(core.UnhexBytes("0000")))
+    expect(IsWfdLocation("wfd:42:00:00:00:01:00"))
+    expect(!IsWfdLocation("cast:192.168.1.40:8009"))
+}

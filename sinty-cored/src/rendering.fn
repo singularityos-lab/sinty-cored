@@ -18,7 +18,9 @@ methods Daemon {
         self.rendererShowings = texts.NewList()
         self.changed("Searching")
         self.changed("Renderers")
+        self.rendererSearches = 2
         self.launch(0 - 1, "renderers", false)
+        self.launch(0 - 1, "displays", false)
     }
 
     fn renderersShape(self) busservice.Shape {
@@ -57,11 +59,15 @@ methods Daemon {
         }
         const token = newStreamToken()
         if token == "" return failure(call, "Failed", "no random bytes")
-        if IsCastLocation(location) {
+        if IsCastLocation(location) || IsWfdLocation(location) {
             self.stopRenderer()
             self.rendererToken = text.Copy(token)
             self.rendererLocation = text.Copy(location)
-            const casting = "cast " + core.HexOf(location) + " " + token +
+            var kind = "cast "
+            if IsWfdLocation(location) {
+                kind = "miracast "
+            }
+            const casting = kind + core.HexOf(location) + " " + token +
                 self.placeRequest() + self.codecLines() + "\nready"
             self.launch(0 - 1, casting, true)
             return dbus.NewReturn(call)

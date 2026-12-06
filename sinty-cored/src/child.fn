@@ -82,6 +82,30 @@ fn noOrders() own orders {
     own orders { pending = "" ended = false }
 }
 
+// Runs a search for renderers or for displays in Wi-Fi Direct range.
+fn runSearch(kind String) i32 {
+    if kind == "renderers" return runRendererSearch()
+    if kind == "displays" return runDisplaySearch()
+    1
+}
+
+// Tells whether a helper of this kind sends the desktop somewhere.
+fn streamingKind(kind String) bool {
+    kind == "session" || kind == "browser" || kind == "cast" ||
+        kind == "miracast"
+}
+
+// Shows the desktop on a Cast device or a Wi-Fi Display receiver.
+fn runCasting(
+    &given orders,
+    kind String,
+    location String,
+    place sessionPlace
+) i32 {
+    if kind == "miracast" return runMiracast(&given, location, place)
+    runCast(&given, location, place)
+}
+
 // Runs the helper of one connection of a screen.
 fn runPeer() i32 {
     var given = noOrders()
@@ -92,9 +116,7 @@ fn runPeer() i32 {
         }
     }
     const fields = texts.Fields(first)
-    if fields.Len() == 1 && fields.At(0) == "renderers" {
-        return runRendererSearch()
-    }
+    if fields.Len() == 1 return runSearch(fields.At(0))
     if fields.Len() != 5 return 1
     if fields.At(0) == "renderer" {
         return runRenderer(
@@ -114,8 +136,7 @@ fn runPeer() i32 {
             fields.At(4)
         )
     }
-    const kind = fields.At(0)
-    if kind != "session" && kind != "browser" && kind != "cast" return 1
+    if !streamingKind(fields.At(0)) return 1
     var screens = core.NoCoreScreens()
     var codecs = texts.NewList()
     var stream = streamGrant { token = "" host = "" }
@@ -149,8 +170,9 @@ fn runPeer() i32 {
     if fields.At(0) == "browser" {
         return runBrowser(&given, fields.At(1), fields.At(2), place, stream)
     }
-    if fields.At(0) == "cast" {
-        return runCast(&given, core.UnhexText(fields.At(1)), place)
+    if fields.At(0) == "cast" || fields.At(0) == "miracast" {
+        const location = core.UnhexText(fields.At(1))
+        return runCasting(&given, fields.At(0), location, place)
     }
     runSession(&given, fields.At(1), fields.At(2), place, $screens)
 }
@@ -409,22 +431,48 @@ struct hardwareCoder implements core.StreamCoder {
     }
 }
 
+// The stream a viewer asked for: the size it is coded at, its frames a
+// second and whether it is Constrained Baseline. A width of 0 codes each
+// frame at the size it was captured, as Main at `gpuRate`.
+struct streamShape {
+    width u32
+    height u32
+    rate u32
+    baseline bool
+}
+
+fn capturedShape() streamShape {
+    streamShape { width = 0 height = 0 rate = 0 baseline = false }
+}
+
 // Opens H.264 encoders on a GPU through VA-API for the sizes a session
-// needs.
+// needs, scaling the frames when the viewer asked for a size of its own.
 struct gpuCodec implements core.StreamHardware {
     node String
+    shape streamShape
 
     fn Open(&self, width u32, height u32) Result<own core.StreamCoder, String> {
-        const wide = u64.From(width)
-        const high = u64.From(height)
-        const made = vaapi.NewEncoder(
-            self.node,
-            wide,
-            high,
-            gpuBitrate(wide, high),
-            gpuRate(),
-            u64.From(gpuRate()) * 2
-        ) else reason {
+        var coded = streamShape {
+            width = width
+            height = height
+            rate = gpuRate()
+            baseline = false
+        }
+        if self.shape.width != 0 {
+            coded = self.shape
+        }
+        const wide = u64.From(coded.width)
+        const high = u64.From(coded.height)
+        const made = vaapi.OpenEncoder(self.node, vaapi.Shape {
+            Width = wide
+            Height = high
+            SourceWidth = u64.From(width)
+            SourceHeight = u64.From(height)
+            Bitrate = gpuBitrate(wide, high)
+            Rate = coded.rate
+            Period = u64.From(coded.rate) * 2
+            Baseline = coded.baseline
+        }) else reason {
             return .Err(reason)
         }
         .Ok(own gpuCoder { encoder = made })
@@ -516,7 +564,7 @@ fn deviceOf(line String) String {
 fn hardwareOf(line String) Option<own core.StreamHardware> {
     match gpuNodeOf(line) {
         Some(node): {
-            return .Some(own gpuCodec { node = node })
+            return .Some(own gpuCodec { node = node shape = capturedShape() })
         }
         None: {}
     }

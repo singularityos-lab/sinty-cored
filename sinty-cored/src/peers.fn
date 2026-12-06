@@ -49,7 +49,9 @@ struct peer {
 // Returns the stream token a renderer helper was started with.
 fn tokenOf(request String) String {
     const fields = texts.Fields(request)
-    if text.StartsWith(request, "cast ") && fields.Len() >= 3 {
+    const casting = text.StartsWith(request, "cast ") ||
+        text.StartsWith(request, "miracast ")
+    if casting && fields.Len() >= 3 {
         return text.Copy(fields.At(2))
     }
     if !text.StartsWith(request, "renderer ") return ""
@@ -135,9 +137,10 @@ methods Daemon {
             pending = ""
             session = session
             browser = text.StartsWith(request, "browser ")
-            searching = request == "renderers"
+            searching = request == "renderers" || request == "displays"
             rendering = text.StartsWith(request, "renderer ") ||
-                text.StartsWith(request, "cast ")
+                text.StartsWith(request, "cast ") ||
+                text.StartsWith(request, "miracast ")
             streaming = false
             token = tokenOf(request)
             screen = ""
@@ -360,6 +363,10 @@ methods Daemon {
 
     fn finished(&self, running peer) void {
         if running.searching {
+            if self.rendererSearches > 0 {
+                self.rendererSearches -= 1
+            }
+            if self.rendererSearches > 0 return
             self.rendererSearching = false
             self.changed("Searching")
             return
