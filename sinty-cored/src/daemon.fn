@@ -96,6 +96,10 @@ struct Daemon {
     pairing bool
     pairUntil u64
     pairingScreen String
+    browserCode String
+    browserAddress String
+    browserUntil u64
+    browserMisses u64
     screens own core.CoreScreens
     listener i32
     discovery i32
@@ -165,6 +169,8 @@ struct Daemon {
         values.Shaped("Screens", self.screensShape())
         values.Flag("Pairing", self.pairing)
         values.Text("PairingScreen", self.pairingScreen)
+        values.Text("BrowserAddress", self.browserAddress)
+        values.Text("BrowserCode", self.browserCode)
         values.Text("Route", self.route)
         values.Text("Direct", self.direct)
         values.Text("Phone", self.phone)
@@ -287,6 +293,10 @@ struct Daemon {
                 None: {}
             }
         }
+        const browser = self.browserDeadline()
+        if browser != 0 && (soonest == 0 || browser < soonest) {
+            soonest = browser
+        }
         const starting = self.startDeadline()
         if starting != 0 && (soonest == 0 || starting < soonest) {
             soonest = starting
@@ -378,6 +388,7 @@ struct Daemon {
             }
         }
         self.directDue()
+        self.browserDue(now)
     }
 
     // Takes a connection from a screen; one reaching the Core on a
@@ -441,6 +452,10 @@ struct Daemon {
                         return
                     }
                     self.bus.Forget(descriptor)
+                    if text.StartsWith(entry.head, "47455420") {
+                        self.startBrowser(descriptor, entry.head)
+                        return
+                    }
                     const head = core.UnhexBytes(entry.head)
                     const fifth = head.At(4) else {
                         linux.CloseDescriptor(descriptor)
@@ -632,6 +647,10 @@ fn newDaemon(
         pairing = false
         pairUntil = 0
         pairingScreen = ""
+        browserCode = ""
+        browserAddress = ""
+        browserUntil = 0
+        browserMisses = 0
         screens = core.NoCoreScreens()
         listener = 0 - 1
         discovery = 0 - 1

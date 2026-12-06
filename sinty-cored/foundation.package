@@ -15,5 +15,8 @@ dependency sintysystem ^0.2.2 registry foundation
 dependency sysfiles ^0.1.5 registry foundation
 dependency texts ^0.1.10 registry foundation
 dependency users ^0.1.2 registry foundation
-dependency v4l2 ^0.1.5 registry foundation
+dependency v4l2 ^0.1.6 registry foundation
 dependency vaapi ^0.1.1 registry foundation
+dependency webrtc ^0.1.0 registry foundation
+dependency websocket ^0.1.0 registry foundation
+dependency crypto ^0.1.4 registry foundation

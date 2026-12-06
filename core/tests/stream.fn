@@ -204,6 +204,8 @@ struct fakeCoder implements StreamCoder {
         875967048
     }
 
+    fn KeyFrame(&self) void {}
+
     fn Close(&self) void {}
 }
 

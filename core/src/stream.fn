@@ -331,6 +331,8 @@ contract StreamCoder {
     fn Encode(&self, pixels bytes.Bytes, stride u64) Result<own bytes.Bytes, String>
     // Names the format of what it makes.
     fn Format(self) u32
+    // Makes the next frame one a decoder can start from.
+    fn KeyFrame(&self) void
     // Lets the hardware go.
     fn Close(&self) void
 }

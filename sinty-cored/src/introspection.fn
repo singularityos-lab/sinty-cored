@@ -34,6 +34,9 @@ fn description() String {
         "pe=\"s\" direction=\"in\"></arg></method><method name=\"SetForm" +
         "\"><arg type=\"s\" direction=\"in\"></arg></method><method name=" +
         "\"SetUsbMode\"><arg type=\"s\" direction=\"in\"></arg></method><" +
+        "method name=\"ShowInBrowser\"><arg type=\"s\" direction=\"out\">" +
+        "</arg><arg type=\"s\" direction=\"out\"></arg></method><method " +
+        "name=\"StopBrowser\"></method><" +
         "method name=\"StartPairing\"><arg type=\"s\" direction=\"out\"><" +
         "/arg></method><signal name=\"PairingRequest\"><arg name=\"screen" +
         "\" type=\"s\"></arg></signal><signal name=\"PairingFinished\"><a" +
@@ -45,6 +48,12 @@ fn description() String {
         "\" type=\"d\"></arg><arg name=\"progress\" type=\"d\"></arg></si" +
         "gnal><signal name=\"RemotePointer\"><arg name=\"screen\" type=\"s\"></arg><arg name=\"name\" type=\"s\"></arg><arg name=\"x\" type=\"d\"></arg><arg name=\"y\" type=\"d\"></arg></signal>" +
         "<signal name=\"RemotePointerGone\"><arg name=\"screen\" type=\"s\"></arg></signal>" +
+        "<property name=\"BrowserAddress\" type=\"s\" access=\"read\">" +
+        "<annotation name=\"org.freedesktop.DBus.Property.EmitsChangedSig" +
+        "nal\" value=\"true\"></annotation></property>" +
+        "<property name=\"BrowserCode\" type=\"s\" access=\"read\">" +
+        "<annotation name=\"org.freedesktop.DBus.Property.EmitsChangedSig" +
+        "nal\" value=\"true\"></annotation></property>" +
         "<property name=\"Screens\" type=\"a(ssb)\" access=\"read\">" +
         "<annotation name=\"org.freedesktop.DBus.Property.EmitsChangedSig" +
         "nal\" value=\"true\"></annotation></property><property name=\"Pa" +

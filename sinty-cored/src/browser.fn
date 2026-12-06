@@ -1,0 +1,785 @@
+package sinty.cored
+
+import linux
+import sinty.core
+import std.bytes
+import std.text
+import std.time
+import texts
+import v4l2
+import vaapi
+import webrtc
+import websocket
+
+// Tokens the browser helper watches its descriptors under.
+fn browserSocket() u64 {
+    1
+}
+
+fn browserOrders() u64 {
+    2
+}
+
+fn browserDesktop() u64 {
+    3
+}
+
+fn browserMedia() u64 {
+    4
+}
+
+// Holds how long a browser has to send its request, its code and offer,
+// and then to connect.
+fn browserGreeting() u64 {
+    10000
+}
+
+fn browserConnecting() u64 {
+    20000
+}
+
+// Holds how long a connected browser may go without a connectivity
+// check; browsers send one every few seconds.
+fn browserSilence() u64 {
+    15000
+}
+
+fn browserRetransmit() u64 {
+    250
+}
+
+fn browserReport() u64 {
+    1000
+}
+
+// Seconds from 1900, where NTP time starts, to 1970.
+fn ntpEpoch() u64 {
+    2208988800
+}
+
+// Reads from the browser's connection until `until`; nothing once it
+// closed or the time ran out.
+fn readBrowser(poller linux.Poller, until u64) Option<own bytes.Bytes> {
+    const left = leftMilliseconds(until)
+    if left == 0 return .None
+    const ready = poller.Wait(left) else {
+        return .None
+    }
+    if ready.TimedOut || ready.Token != browserSocket() return .None
+    const chunk = linux.ReadSome(socketDescriptor(), 65536) else {
+        return .None
+    }
+    if byteCount(chunk) == 0 return .None
+    .Some(chunk)
+}
+
+fn appended(head bytes.Bytes, tail bytes.Bytes) own bytes.Bytes {
+    match core.Joined(head, tail) {
+        Ok(found): found
+        Err(error): core.CopiedBytes(head)
+    }
+}
+
+// Returns the Host header of a request head.
+fn hostOf(head String) String {
+    const lines = texts.Lines(head)
+    var index = 1
+    while index < lines.Len() {
+        const line = texts.Trim(lines.At(index))
+        index += 1
+        const cut = texts.Cut(line, ":")
+        if texts.Lower(texts.Trim(cut.Before)) == "host" {
+            return texts.Trim(cut.After)
+        }
+    }
+    ""
+}
+
+// Splits `a.b.c.d:port` or `[address]:port`.
+struct hostPort {
+    host String
+    port u64
+}
+
+fn splitAddress(address String) hostPort {
+    var at = text.ByteLen(address)
+    while at > 0 {
+        at -= 1
+        if texts.ByteAt(address, at) == 58 break
+    }
+    var host = match text.Slice(address, 0, at) {
+        Ok(found): found
+        Err(error): ""
+    }
+    const port = match text.Slice(address, at + 1, text.ByteLen(address)) {
+        Ok(found): numberIn(found)
+        Err(error): 0
+    }
+    if text.StartsWith(host, "[") && text.ByteLen(host) > 2 {
+        host = match text.Slice(host, 1, text.ByteLen(host) - 1) {
+            Ok(found): found
+            Err(error): ""
+        }
+    }
+    hostPort { host = host port = port }
+}
+
+fn hostIn(address String) String {
+    const parts = splitAddress(address)
+    text.Copy(parts.host)
+}
+
+fn joinAddress(host String, port u64) String {
+    const number = texts.FormatUnsigned(port, 10)
+    if text.Contains(host, ":") return "[" + host + "]:" + number
+    host + ":" + number
+}
+
+// Returns the codec line, best first, that codes H.264.
+fn h264Codec(codecs texts.List) Option<String> {
+    var index = 0
+    while index < codecs.Len() {
+        const line = codecs.At(index)
+        index += 1
+        match gpuNodeOf(line) {
+            Some(node): {
+                return .Some(text.Copy(line))
+            }
+            None: {}
+        }
+        match v4l2.ParseCodec(line) {
+            Some(codec): {
+                if codec.Format == vaapi.H264() return .Some(text.Copy(line))
+            }
+            None: {}
+        }
+    }
+    .None
+}
+
+// Runs the helper of a browser on the network asking for the screen:
+// the page, then a WebSocket that takes the code and the offer, then the
+// stream over WebRTC.
+fn runBrowser(&given orders, code String, head String, place sessionPlace) i32 {
+    // Without non-blocking input the helper would wait on the daemon.
+    discard linux.DoNotWait(0)
+    const poller = linux.NewPoller() else {
+        return 1
+    }
+    match poller.Watch(socketDescriptor(), browserSocket()) {
+        Ok: {}
+        Err(error): {
+            return 1
+        }
+    }
+    var received = core.UnhexBytes(head)
+    const until = nowMilliseconds() + browserGreeting()
+    while websocket.HeadSize(received) == 0 {
+        if byteCount(received) > 16384 return 0
+        const chunk = match readBrowser(poller, until) {
+            Some(found): found
+            None: {
+                return 0
+            }
+        }
+        received = appended(received, chunk)
+    }
+    const size = websocket.HeadSize(received)
+    const headBytes = match received.Slice(0, size) {
+        Ok(found): found
+        Err(error): {
+            return 0
+        }
+    }
+    const rest = match received.Slice(size, byteCount(received)) {
+        Ok(found): found
+        Err(error): {
+            return 0
+        }
+    }
+    const headText = texts.Lossy(headBytes)
+    const request = websocket.ReadRequest(headText) else {
+        return 0
+    }
+    if request.Method != "GET" {
+        reply(httpResponse("405 Method Not Allowed", "text/plain", ""))
+        return 0
+    }
+    if request.Path == "/" {
+        reply(httpResponse("200 OK", "text/html; charset=utf-8", browserPage()))
+        return 0
+    }
+    if request.Path != "/signal" || request.Key == "" {
+        reply(httpResponse("404 Not Found", "text/plain", ""))
+        return 0
+    }
+    if request.Origin != "http://" + hostOf(headText) {
+        reply(httpResponse("403 Forbidden", "text/plain", ""))
+        return 0
+    }
+    const accepting = websocket.Accepting(request.Key) else {
+        return 0
+    }
+    reply(core.TextBytes(accepting))
+    var link = own browserLink {
+        reader = websocket.NewReader(65536)
+        closed = false
+    }
+    link.reader.Feed(rest)
+    const message = match link.WaitText(poller, until) {
+        Some(found): found
+        None: {
+            return 0
+        }
+    }
+    const parts = texts.Cut(message, "\n")
+    if !sameCode(texts.Trim(parts.Before), core.UnhexText(code)) {
+        say("wrong")
+        link.SendText("wrong")
+        link.Close()
+        return 0
+    }
+    serveBrowser(&given, poller, $link, parts.After, place)
+}
+
+// Compares codes without stopping at the first difference.
+fn sameCode(given String, wanted String) bool {
+    if text.ByteLen(given) != text.ByteLen(wanted) || text.ByteLen(wanted) == 0 {
+        return false
+    }
+    var differ u64 = 0
+    var index u64 = 0
+    while index < text.ByteLen(wanted) {
+        differ = differ | (texts.ByteAt(given, index) ^ texts.ByteAt(wanted, index))
+        index += 1
+    }
+    differ == 0
+}
+
+fn reply(data bytes.Bytes) void {
+    // A browser that left needs no answer.
+    discard sendAll(socketDescriptor(), data)
+}
+
+// The WebSocket the page signals through.
+struct browserLink {
+    reader own websocket.Reader
+    closed bool
+
+    fn SendText(&self, value String) void {
+        if self.closed return
+        if !sendAll(socketDescriptor(), websocket.Frame(websocket.Text(), core.TextBytes(value))) {
+            self.closed = true
+        }
+    }
+
+    fn Close(&self) void {
+        if self.closed return
+        // The connection ends either way.
+        discard sendAll(socketDescriptor(), websocket.CloseFrame(1000))
+        self.closed = true
+    }
+
+    // Waits for the next text message until `until`.
+    fn WaitText(&self, poller linux.Poller, until u64) Option<String> {
+        while true {
+            match self.Take() {
+                Some(found): {
+                    return .Some(found)
+                }
+                None: {}
+            }
+            if self.closed return .None
+            const chunk = match readBrowser(poller, until) {
+                Some(found): found
+                None: {
+                    return .None
+                }
+            }
+            self.reader.Feed(chunk)
+        }
+        .None
+    }
+
+    // Takes a whole text message that already arrived, answering pings
+    // on the way; marks the link closed when the page closed it.
+    fn Take(&self) Option<String> {
+        while true {
+            const next = self.reader.Next() else {
+                self.closed = true
+                return .None
+            }
+            const message = match next {
+                Some(found): found
+                None: {
+                    return .None
+                }
+            }
+            if message.Kind == websocket.Text() return .Some(texts.Lossy(message.Data))
+            if message.Kind == websocket.Close() {
+                self.Close()
+                return .None
+            }
+            if message.Kind == websocket.Ping() {
+                const pong = websocket.Frame(websocket.Pong(), message.Data)
+                // A page that left is noticed on the next read.
+                discard sendAll(socketDescriptor(), pong)
+            }
+        }
+        .None
+    }
+
+    // Reads what the page sent; false once it closed.
+    fn Received(&self) bool {
+        const chunk = linux.ReadSome(socketDescriptor(), 65536) else {
+            return false
+        }
+        if byteCount(chunk) == 0 return false
+        self.reader.Feed(chunk)
+        while !self.closed {
+            match self.Take() {
+                Some(found): {}
+                None: {
+                    return !self.closed
+                }
+            }
+        }
+        false
+    }
+}
+
+fn unavailable($link own browserLink, reason String) i32 {
+    var held = link
+    if reason != "" {
+        note("browser: " + reason)
+    }
+    held.SendText("unavailable")
+    held.Close()
+    0
+}
+
+// Answers the page's offer and starts showing the desktop to it.
+fn serveBrowser(
+    &given orders,
+    poller linux.Poller,
+    $link own browserLink,
+    offer String,
+    place sessionPlace
+) i32 {
+    const line = match h264Codec(place.codecs) {
+        Some(found): found
+        None: {
+            return unavailable($link, "no H.264 encoder")
+        }
+    }
+    if place.socket == "" return unavailable($link, core.NoDesktop())
+    const connected = core.ConnectDesktop(place.socket) else reason {
+        return unavailable($link, reason)
+    }
+    var desktop = connected
+    if !desktop.CanCapture() {
+        desktop.Close()
+        return unavailable($link, "the desktop does not allow capture")
+    }
+    const hardware = match hardwareOf(line) {
+        Some(found): found
+        None: {
+            desktop.Close()
+            return unavailable($link, "no H.264 encoder")
+        }
+    }
+    const opened = openMedia(offer) else reason {
+        desktop.Close()
+        return unavailable($link, reason)
+    }
+    const mediaPort {
+        descriptor as mediaDescriptor
+        peer as madePeer
+        answer as answer
+        remote as remote
+    } = opened
+    var shown = own browserShow {
+        link = link
+        desktop = desktop
+        peer = madePeer
+        media = mediaDescriptor
+        hardware = hardware
+        coder = .None
+        coderOpen = false
+        device = deviceOf(line)
+        width = 0
+        height = 0
+        capturing = false
+        keyPending = true
+        said = false
+        remote = remote
+        deadline = nowMilliseconds() + browserConnecting()
+        checks = 0
+        lastCheck = 0
+        nextRetransmit = 0
+        nextReport = 0
+        ended = false
+    }
+    shown.link.SendText(answer)
+    shown.Run(&given, poller)
+}
+
+// The UDP port the stream leaves from and the peer that uses it.
+struct mediaPort {
+    descriptor i32
+    peer own webrtc.Peer
+    answer String
+    remote String
+}
+
+// Binds a UDP port on the address the page reached and answers the
+// offer for it.
+fn openMedia(offer String) Result<own mediaPort, String> {
+    const local = linux.LocalAddress(socketDescriptor()) else error {
+        return .Err(linux.Describe(error))
+    }
+    const remote = match linux.RemoteAddress(socketDescriptor()) {
+        Ok(found): hostIn(found)
+        Err(error): ""
+    }
+    const host = hostIn(local)
+    const bound = linux.BindInternet(joinAddress(host, 0)) else error {
+        return .Err("listen udp: " + linux.Describe(error))
+    }
+    const where = linux.LocalAddress(bound) else error {
+        linux.CloseDescriptor(bound)
+        return .Err(linux.Describe(error))
+    }
+    const port = splitAddress(where).port
+    const started = webrtc.NewPeer(offer, host, port) else reason {
+        linux.CloseDescriptor(bound)
+        return .Err(reason)
+    }
+    const webrtc.Started { Peer as made Answer as answer } = started
+    .Ok(own mediaPort {
+        descriptor = bound
+        peer = made
+        answer = answer
+        remote = remote
+    })
+}
+
+// Shows the desktop to one browser.
+struct browserShow {
+    link own browserLink
+    desktop own core.WaylandDesktop
+    peer own webrtc.Peer
+    media i32
+    hardware own core.StreamHardware
+    coder Option<own core.StreamCoder>
+    coderOpen bool
+    device String
+    width u32
+    height u32
+    capturing bool
+    keyPending bool
+    said bool
+    remote String
+    deadline u64
+    checks u64
+    lastCheck u64
+    nextRetransmit u64
+    nextReport u64
+    ended bool
+
+    fn Run(&self, &given orders, poller linux.Poller) i32 {
+        const watched = self.watch(poller)
+        var code i32 = 1
+        if watched {
+            code = self.serve(poller, &given)
+        }
+        self.close()
+        code
+    }
+
+    fn watch(&self, poller linux.Poller) bool {
+        match poller.Watch(0, browserOrders()) {
+            Ok: {}
+            Err(error): {
+                return false
+            }
+        }
+        match poller.Watch(self.desktop.Descriptor(), browserDesktop()) {
+            Ok: {}
+            Err(error): {
+                return false
+            }
+        }
+        match poller.Watch(self.media, browserMedia()) {
+            Ok: true
+            Err(error): false
+        }
+    }
+
+    fn serve(&self, poller linux.Poller, &given orders) i32 {
+        while !self.ended {
+            if self.peer.Ready() {
+                self.announce()
+                self.grab()
+            }
+            const ready = poller.Wait(self.waitFor()) else {
+                return 1
+            }
+            if !ready.TimedOut {
+                const code = self.woke(ready.Token, &given)
+                if code >= 0 return code
+            }
+            self.desktop.Expire(nowMilliseconds())
+            if !self.captured() return 1
+            self.timers()
+        }
+        self.link.Close()
+        0
+    }
+
+    fn woke(&self, token u64, &given orders) i32 {
+        if token == browserOrders() {
+            given.Read()
+            if stopOrdered(&given) || given.ended {
+                self.link.Close()
+                return 0
+            }
+        }
+        if token == browserSocket() && !self.link.Received() return 0
+        if token == browserMedia() {
+            self.readMedia()
+        }
+        if token != browserDesktop() return 0 - 1
+        match self.desktop.Dispatch() {
+            Ok: {}
+            Err(reason): {
+                note("desktop: " + reason)
+                return 1
+            }
+        }
+        if !self.captured() return 1
+        0 - 1
+    }
+
+    fn waitFor(&self) i64 {
+        const now = nowMilliseconds()
+        var soonest = now + browserReport()
+        match self.desktop.CaptureDeadline() {
+            Some(at): {
+                soonest = earlier(soonest, at)
+            }
+            None: {}
+        }
+        if !self.peer.Ready() {
+            soonest = earlier(soonest, self.nextRetransmit)
+        }
+        if soonest <= now return 0
+        const left = i64.From(soonest - now) else {
+            return 1000
+        }
+        left
+    }
+
+    fn announce(&self) void {
+        if self.said return
+        self.said = true
+        self.lastCheck = nowMilliseconds()
+        self.checks = self.peer.Checks()
+        say("open browser " + core.HexOf(self.remote) + " 0")
+        if self.device != "" {
+            say("encoder " + core.HexOf(self.device))
+        }
+    }
+
+    // Retransmits the handshake while it waits, ends a browser that went
+    // quiet and sends a sender report every second.
+    fn timers(&self) void {
+        const now = nowMilliseconds()
+        if self.peer.Closed() {
+            self.ended = true
+            return
+        }
+        if !self.peer.Ready() {
+            if now >= self.deadline {
+                self.ended = true
+                return
+            }
+            if now < self.nextRetransmit return
+            self.nextRetransmit = now + browserRetransmit()
+            const again = self.peer.Retransmit()
+            self.sendMedia(again)
+            return
+        }
+        if self.peer.Checks() != self.checks {
+            self.checks = self.peer.Checks()
+            self.lastCheck = now
+        }
+        if now > self.lastCheck + browserSilence() {
+            self.ended = true
+            return
+        }
+        if now < self.nextReport return
+        self.nextReport = now + browserReport()
+        const report = self.peer.Report(ntpNow(), timestamp90k()) else {
+            return
+        }
+        self.sendTo(self.peer.PeerHost(), self.peer.PeerPort(), report)
+    }
+
+    fn readMedia(&self) void {
+        const received = linux.ReceiveFrom(self.media, 2048) else {
+            return
+        }
+        const from = splitAddress(received.From)
+        const answered = self.peer.Receive(received.Data, from.host, from.port)
+        match answered {
+            Ok(found): self.sendMedia(found)
+            Err(reason): {}
+        }
+    }
+
+    fn sendMedia(&self, out webrtc.Reply) void {
+        if out.Port == 0 || byteCount(out.Data) == 0 return
+        self.sendTo(out.Host, out.Port, out.Data)
+    }
+
+    fn sendTo(&self, host String, port u64, data bytes.Bytes) void {
+        // A lost datagram is the browser's to ask for again.
+        discard linux.SendTo(self.media, joinAddress(host, port), data)
+    }
+
+    // Starts the next capture: at once when the browser needs a key
+    // frame, otherwise when the screen changes.
+    fn grab(&self) void {
+        if self.capturing return
+        if self.peer.KeyFrameWanted() {
+            self.keyPending = true
+        }
+        const onDamage = !self.keyPending
+        match self.desktop.StartCapture(true, onDamage) {
+            Ok: {
+                self.capturing = true
+            }
+            Err(reason): {
+                note("capture: " + reason)
+                self.ended = true
+            }
+        }
+    }
+
+    // Codes and sends the frame a capture gave; false when it failed.
+    fn captured(&self) bool {
+        const taken = match self.desktop.TakeCaptured() {
+            Some(found): found
+            None: {
+                return true
+            }
+        }
+        self.capturing = false
+        var done = taken
+        if done.Failure != "" {
+            note("capture: " + done.Failure)
+            return false
+        }
+        const frame = match done.TakeFrame() {
+            Some(found): found
+            None: {
+                return true
+            }
+        }
+        const coded = self.code(frame.Width, frame.Height, frame.Stride, frame.Pixels) else reason {
+            note("frame: " + reason)
+            return false
+        }
+        if byteCount(coded) == 0 return true
+        const datagrams = self.peer.Send(coded, timestamp90k()) else reason {
+            note("frame: " + reason)
+            return false
+        }
+        var index u64 = 0
+        while index < datagrams.Len() {
+            const one = datagrams.At(index) else {
+                break
+            }
+            self.sendTo(self.peer.PeerHost(), self.peer.PeerPort(), one)
+            index += 1
+        }
+        true
+    }
+
+    fn code(
+        &self,
+        width u32,
+        height u32,
+        stride u64,
+        pixels bytes.Bytes
+    ) Result<own bytes.Bytes, String> {
+        if !self.coderOpen || width != self.width || height != self.height {
+            self.closeCoder()
+            const made = self.hardware.Open(width, height) else reason {
+                return .Err(reason)
+            }
+            self.coder = .Some(made)
+            self.coderOpen = true
+            self.width = width
+            self.height = height
+            self.keyPending = false
+        }
+        var held = replace self.coder with .None
+        const result = match held {
+            Some(found): {
+                var coder = found
+                if self.keyPending {
+                    coder.KeyFrame()
+                    self.keyPending = false
+                }
+                const coded = coder.Encode(pixels, stride)
+                self.coder = .Some(coder)
+                coded
+            }
+            None: .Err("no coder")
+        }
+        result
+    }
+
+    fn closeCoder(&self) void {
+        self.coderOpen = false
+        const gone = replace self.coder with .None
+        match gone {
+            Some(found): {
+                var closing = found
+                closing.Close()
+            }
+            None: {}
+        }
+    }
+
+    fn close(&self) void {
+        self.closeCoder()
+        self.desktop.Close()
+        linux.CloseDescriptor(self.media)
+    }
+}
+
+fn stopOrdered(&given orders) bool {
+    while true {
+        const line = match given.Next() {
+            Some(found): found
+            None: {
+                return false
+            }
+        }
+        if line == "stop" return true
+    }
+    false
+}
+
+// Returns the RTP time of now on the 90 kHz clock video uses.
+fn timestamp90k() u64 {
+    (linux.MonotonicMicroseconds() * 9 / 100) & 4294967295
+}
+
+// Returns now as a 64-bit NTP time, to the second.
+fn ntpNow() u64 {
+    (time.Now().Unix() + ntpEpoch()) << 32
+}

@@ -11,7 +11,8 @@ import texts
 // arguments.
 fn methodTable() String {
     "AdmitScreen:ss Backup:h CancelPairing: ConfirmPairing:s DirectNetwork: " +
-        "Restore:hs RevokeScreen:s SetForm:s SetUsbMode:s StartPairing:"
+        "Restore:hs RevokeScreen:s SetForm:s SetUsbMode:s ShowInBrowser: " +
+        "StartPairing: StopBrowser:"
 }
 
 fn failure(call dbus.Message, name String, message String) own dbus.Message {
@@ -135,6 +136,11 @@ methods Daemon {
         if name == "RevokeScreen" return self.revokeScreen(call, given.At(0))
         if name == "SetUsbMode" return self.setUsbMode(call, given.At(0))
         if name == "SetForm" return self.setForm(call, given.At(0))
+        if name == "ShowInBrowser" return self.showInBrowser(call)
+        if name == "StopBrowser" {
+            self.stopBrowser()
+            return dbus.NewReturn(call)
+        }
         self.directNetwork(call)
     }
 

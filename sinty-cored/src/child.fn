@@ -102,7 +102,7 @@ fn runPeer() i32 {
             fields.At(4)
         )
     }
-    if fields.At(0) != "session" return 1
+    if fields.At(0) != "session" && fields.At(0) != "browser" return 1
     var screens = core.NoCoreScreens()
     var codecs = texts.NewList()
     while true {
@@ -125,6 +125,9 @@ fn runPeer() i32 {
         socket = core.UnhexText(fields.At(3))
         owner = numberIn(fields.At(4))
         codecs = codecs
+    }
+    if fields.At(0) == "browser" {
+        return runBrowser(&given, fields.At(1), fields.At(2), place)
     }
     runSession(&given, fields.At(1), fields.At(2), place, $screens)
 }
@@ -372,6 +375,12 @@ struct hardwareCoder implements core.StreamCoder {
         format
     }
 
+    fn KeyFrame(&self) void {
+        // A codec without the control sends its next key frame on its own
+        // schedule.
+        discard self.encoder.ForceKeyFrame()
+    }
+
     fn Close(&self) void {
         self.encoder.Close()
     }
@@ -412,6 +421,10 @@ struct gpuCoder implements core.StreamCoder {
             return 0
         }
         format
+    }
+
+    fn KeyFrame(&self) void {
+        self.encoder.Restart()
     }
 
     fn Close(&self) void {

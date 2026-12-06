@@ -1,0 +1,82 @@
+package sinty.cored
+
+import sinty.core
+import std.bytes
+import std.text
+import texts
+
+// The page a browser on the network opens to show this computer's
+// screen: it asks for the code the computer shows, sends its offer
+// through `/signal` and plays the stream that comes back.
+fn browserPage() String {
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
+        "<title>Screen</title><style>" +
+        "html,body{margin:0;height:100%;background:#000;color:#fff;" +
+        "font:16px system-ui,sans-serif}" +
+        "video{position:fixed;inset:0;width:100%;height:100%;" +
+        "object-fit:contain;background:#000}" +
+        "form{position:fixed;inset:0;display:flex;flex-direction:column;" +
+        "align-items:center;justify-content:center;gap:16px;padding:24px}" +
+        "input{font:600 32px ui-monospace,monospace;letter-spacing:.3em;" +
+        "text-align:center;width:7.5em;padding:12px;border-radius:12px;" +
+        "border:1px solid #555;background:#111;color:#fff}" +
+        "input:focus{outline:2px solid #fff;outline-offset:2px}" +
+        "button{font:inherit;padding:10px 28px;border-radius:999px;" +
+        "border:0;background:#fff;color:#000;cursor:pointer}" +
+        "button:focus-visible{outline:2px solid #fff;outline-offset:3px}" +
+        "p{margin:0;color:#bbb;min-height:1.4em}[hidden]{display:none}" +
+        "</style></head><body>" +
+        "<video id=\"v\" autoplay playsinline muted hidden></video>" +
+        "<form id=\"f\"><label for=\"c\">Enter the code shown on the " +
+        "computer</label><input id=\"c\" inputmode=\"numeric\" " +
+        "autocomplete=\"one-time-code\" maxlength=\"6\" pattern=\"[0-9]{6}\" " +
+        "required autofocus><button>Show</button>" +
+        "<p id=\"s\" role=\"status\"></p></form><script>" +
+        "const f=document.getElementById('f'),c=document.getElementById('c')," +
+        "s=document.getElementById('s'),v=document.getElementById('v');" +
+        "const told={wrong:'That code is not the one on the computer.'," +
+        "unavailable:'The computer cannot show its screen right now.'};" +
+        "f.onsubmit=async e=>{e.preventDefault();s.textContent='Connecting';" +
+        "const pc=new RTCPeerConnection();" +
+        "pc.addTransceiver('video',{direction:'recvonly'});" +
+        "const ws=new WebSocket('ws://'+location.host+'/signal');" +
+        "let shown=false;" +
+        "const end=m=>{ws.onclose=null;ws.close();pc.close();" +
+        "v.hidden=true;f.hidden=false;s.textContent=m;c.select()};" +
+        "pc.ontrack=e=>{v.srcObject=new MediaStream([e.track]);" +
+        "shown=true;v.hidden=false;f.hidden=true};" +
+        "pc.onconnectionstatechange=()=>{" +
+        "if(pc.connectionState==='failed')end('The connection was lost.')};" +
+        "await pc.setLocalDescription(await pc.createOffer());" +
+        "ws.onopen=()=>ws.send(c.value+'\\n'+pc.localDescription.sdp);" +
+        "ws.onmessage=m=>{if(told[m.data]){end(told[m.data]);return}" +
+        "pc.setRemoteDescription({type:'answer',sdp:m.data})" +
+        ".catch(()=>end(told.unavailable))};" +
+        "ws.onclose=()=>end(shown?'The computer stopped showing its " +
+        "screen.':told.unavailable)};" +
+        "v.ondblclick=()=>document.fullscreenElement?" +
+        "document.exitFullscreen():v.requestFullscreen();" +
+        "</script></body></html>"
+}
+
+// Writes a whole HTTP response that closes the connection.
+fn httpResponse(status String, kind String, body String) own bytes.Bytes {
+    const length = texts.FormatUnsigned(text.ByteLen(body), 10)
+    core.TextBytes(
+        "HTTP/1.1 " + status + "\r\nContent-Type: " + kind +
+        "\r\nContent-Length: " + length +
+        "\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer" +
+        "\r\nX-Content-Type-Options: nosniff" +
+        "\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n" + body
+    )
+}
+
+// Answers a browser asking while the computer shows no code.
+fn NotShowingResponse() own bytes.Bytes {
+    httpResponse(
+        "404 Not Found",
+        "text/plain; charset=utf-8",
+        "This computer is not showing its screen.\n"
+    )
+}

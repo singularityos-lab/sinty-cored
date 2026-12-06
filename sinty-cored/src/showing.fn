@@ -1,0 +1,184 @@
+package sinty.cored
+
+import busservice
+import crypto
+import dbus
+import linux
+import sinty.core
+import sintysystem
+import std.text
+import texts
+
+// Holds how long a code waits for a browser, and keeps waiting after
+// one leaves.
+fn browserWindow() u64 {
+    600000
+}
+
+// Holds how many wrong codes a browser may send before the code
+// changes.
+fn browserTries() u64 {
+    5
+}
+
+// Returns six random digits.
+fn newBrowserCode() String {
+    while true {
+        const raw = crypto.Random(4) else {
+            return ""
+        }
+        var value u64 = 0
+        var index u64 = 0
+        while index < 4 {
+            const one = raw.At(index) else {
+                return ""
+            }
+            value = value * 256 + one
+            index += 1
+        }
+        if value >= 4294000000 continue
+        var digits = texts.FormatUnsigned(value % 1000000, 10)
+        while text.ByteLen(digits) < 6 {
+            digits = "0" + digits
+        }
+        return digits
+    }
+    ""
+}
+
+// Returns an IPv4 address of this computer on a network the Core
+// serves, for the address a browser opens.
+fn browserHost() String {
+    const listed = linux.InterfaceAddresses() else {
+        return ""
+    }
+    var addresses = listed
+    while addresses.Len() > 0 {
+        const entry = match addresses.Dequeue() {
+            Some(found): found
+            None: {
+                return ""
+            }
+        }
+        if entry.Interface == "lo" || text.Contains(entry.Address, ":") continue
+        if sintysystem.AdmitLocal(sintysystem.NetworkDir(), entry.Address) {
+            return text.Copy(entry.Address)
+        }
+    }
+    ""
+}
+
+methods Daemon {
+    // Starts showing the desktop to a browser on the network: returns the
+    // address to open and the code to type there.
+    fn showInBrowser(&self, call dbus.Message) own dbus.Message {
+        if !hasH264(self.config.codecs) {
+            return failure(call, "NoEncoder", "no encoder codes H.264 for a browser")
+        }
+        match self.desktop.Socket() {
+            Some(found): {}
+            None: {
+                return failure(call, "NoDesktop", core.NoDesktop())
+            }
+        }
+        const host = browserHost()
+        if host == "" {
+            return failure(call, "NoNetwork", "this computer is on no network a browser can reach")
+        }
+        if self.browserCode == "" {
+            self.browserCode = newBrowserCode()
+            if self.browserCode == "" return failure(call, "Failed", "no random bytes")
+            self.browserMisses = 0
+        }
+        self.browserAddress = "http://" + host + ":" +
+            texts.FormatUnsigned(self.config.port, 10) + "/"
+        self.browserUntil = nowMilliseconds() + browserWindow()
+        self.changed("BrowserAddress")
+        self.changed("BrowserCode")
+        var shape = busservice.NewShape("ss")
+        shape.Text(self.browserAddress)
+        shape.Text(self.browserCode)
+        busservice.ShapedReply(call, shape)
+    }
+
+    // Stops showing the desktop to browsers and forgets the code.
+    fn stopBrowser(&self) void {
+        self.browserCode = ""
+        self.browserAddress = ""
+        self.browserMisses = 0
+        var count = self.peers.Len()
+        while count > 0 {
+            count -= 1
+            match self.peers.Dequeue() {
+                Some(found): {
+                    var running = found
+                    if running.browser {
+                        running.tell("stop")
+                    }
+                    self.peers.Enqueue($running)
+                }
+                None: {}
+            }
+        }
+        self.changed("BrowserAddress")
+        self.changed("BrowserCode")
+    }
+
+    // Hands a browser's request to a helper, or tells it nothing is shown.
+    fn startBrowser(&self, descriptor i32, head String) void {
+        if self.browserCode == "" {
+            // A browser that left needs no answer.
+            discard linux.WriteAll(descriptor, NotShowingResponse())
+            linux.CloseDescriptor(descriptor)
+            return
+        }
+        const request = "browser " + core.HexOf(self.browserCode) + " " + head +
+            self.placeRequest() + self.codecLines() + "\nready"
+        self.launch(descriptor, request, true)
+    }
+
+    // A browser sent a wrong code: after a few the code changes.
+    fn browserMissed(&self) void {
+        self.browserMisses += 1
+        if self.browserMisses < browserTries() || self.browserCode == "" return
+        self.browserMisses = 0
+        self.browserCode = newBrowserCode()
+        self.changed("BrowserCode")
+    }
+
+    fn browserShowing(&self) bool {
+        var found = false
+        var count = self.peers.Len()
+        while count > 0 {
+            count -= 1
+            match self.peers.Dequeue() {
+                Some(running): {
+                    found = found || (running.browser && running.screen != "")
+                    self.peers.Enqueue($running)
+                }
+                None: {}
+            }
+        }
+        found
+    }
+
+    // Returns when an unused code runs out, or zero.
+    fn browserDeadline(&self) u64 {
+        if self.browserCode == "" || self.browserShowing() return 0
+        self.browserUntil
+    }
+
+    fn browserDue(&self, now u64) void {
+        const until = self.browserDeadline()
+        if until != 0 && now >= until {
+            self.stopBrowser()
+        }
+    }
+}
+
+fn hasH264(codecs texts.List) bool {
+    match h264Codec(codecs) {
+        Some(found): true
+        None: false
+    }
+}

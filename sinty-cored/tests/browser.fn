@@ -1,0 +1,59 @@
+package sinty.cored
+
+import std.text
+import texts
+
+test "a browser code is six digits and changes" {
+    const first = newBrowserCode()
+    expect(text.ByteLen(first) == 6)
+    var index u64 = 0
+    while index < 6 {
+        const digit = texts.ByteAt(first, index)
+        expect(digit >= 48 && digit <= 57)
+        index += 1
+    }
+    var differs = false
+    var tries = 0
+    while tries < 5 && !differs {
+        differs = newBrowserCode() != first
+        tries += 1
+    }
+    expect(differs)
+}
+
+test "only the same code is taken" {
+    expect(sameCode("482913", "482913"))
+    expect(!sameCode("482914", "482913"))
+    expect(!sameCode("48291", "482913"))
+    expect(!sameCode("", ""))
+}
+
+test "addresses are split and joined both ways" {
+    const four = splitAddress("192.168.1.20:47200")
+    expect(four.host == "192.168.1.20" && four.port == 47200)
+    const six = splitAddress("[fe80::1]:5000")
+    expect(six.host == "fe80::1" && six.port == 5000)
+    expect(joinAddress("fe80::1", 5000) == "[fe80::1]:5000")
+    expect(joinAddress("192.168.1.20", 0) == "192.168.1.20:0")
+}
+
+test "the Host header is read whatever its case" {
+    const head = "GET /signal HTTP/1.1\r\nhOsT: 192.168.1.20:47200\r\n\r\n"
+    expect(hostOf(head) == "192.168.1.20:47200")
+    expect(hostOf("GET / HTTP/1.1\r\n\r\n") == "")
+}
+
+test "a browser is offered only an H.264 codec" {
+    var codecs = texts.NewList()
+    expect(!hasH264(codecs))
+    codecs.Append(GPUCodecLine("/dev/dri/renderD128"))
+    expect(hasH264(codecs))
+}
+
+test "the page asks for the code and answers close the connection" {
+    expect(text.Contains(browserPage(), "/signal"))
+    const answer = texts.Lossy(NotShowingResponse())
+    expect(text.StartsWith(answer, "HTTP/1.1 404 Not Found\r\n"))
+    expect(text.Contains(answer, "Connection: close\r\n"))
+    expect(text.Contains(answer, "Content-Length: 41\r\n"))
+}

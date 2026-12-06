@@ -16,6 +16,7 @@ struct peer {
     output i32
     pending String
     session bool
+    browser bool
     screen String
     screenName String
     inputOnly bool
@@ -114,6 +115,7 @@ methods Daemon {
             output = output.Reader
             pending = ""
             session = session
+            browser = text.StartsWith(request, "browser ")
             screen = ""
             screenName = ""
             inputOnly = false
@@ -144,16 +146,8 @@ methods Daemon {
             linux.CloseDescriptor(descriptor)
             return
         }
-        var request = "session " + core.HexBytes(self.identity.Seed) + " " + head
-        match self.desktop.Socket() {
-            Some(found): {
-                request += " " + core.HexOf(found.Path) + " " +
-                    texts.FormatUnsigned(u64.From(found.Owner), 10)
-            }
-            None: {
-                request += " - 0"
-            }
-        }
+        var request = "session " + core.HexBytes(self.identity.Seed) + " " + head +
+            self.placeRequest()
         var listed = screens.Listed()
         while listed.Len() > 0 {
             match listed.Dequeue() {
@@ -163,12 +157,32 @@ methods Daemon {
                 None: {}
             }
         }
+        self.launch(descriptor, request + self.codecLines() + "\nready", true)
+    }
+
+    // Writes where the desktop is for a helper: its socket and owner.
+    fn placeRequest(&self) String {
+        var request = ""
+        match self.desktop.Socket() {
+            Some(found): {
+                request += " " + core.HexOf(found.Path) + " " +
+                    texts.FormatUnsigned(u64.From(found.Owner), 10)
+            }
+            None: {
+                request += " - 0"
+            }
+        }
+        request
+    }
+
+    fn codecLines(&self) String {
+        var lines = ""
         var index = 0
         while index < self.config.codecs.Len() {
-            request += "\ncodec " + self.config.codecs.At(index)
+            lines += "\ncodec " + self.config.codecs.At(index)
             index += 1
         }
-        self.launch(descriptor, request + "\nready", true)
+        lines
     }
 
     // Reads what a helper printed and finishes it once it ended.
@@ -236,6 +250,10 @@ methods Daemon {
                     running.result = "failed"
                 }
             }
+            return
+        }
+        if word == "wrong" {
+            self.browserMissed()
             return
         }
         if word == "result" && fields.Len() == 2 {
@@ -330,6 +348,9 @@ methods Daemon {
             return
         }
         if running.screen == "" return
+        if running.browser {
+            self.browserUntil = nowMilliseconds() + browserWindow()
+        }
         if running.inputOnly {
             var gone = busservice.NewShape("s")
             gone.Text(running.screen)
