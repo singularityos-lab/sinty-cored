@@ -406,7 +406,7 @@ struct StreamSender {
     codedWidth u32
     codedHeight u32
     first bool
-    screen own pixels.Surface
+    screen Option<own pixels.Surface>
 
     // Tells whether a frame may be captured now.
     fn Ready(self) bool {
@@ -556,19 +556,33 @@ struct StreamSender {
         .None
     }
 
-    fn tiled(&self, frame StreamFrame) Result<Option<own StreamOut>, String> {
-        if self.screen.Width() != frame.Width || self.screen.Height() != frame.Height {
-            const fresh = pixels.NewSurface(frame.Width, frame.Height) else error {
-                return .Err(pixels.Describe(error))
+    // Takes the kept surface when it has the size of a frame, or a new one.
+    fn takeScreen(&self, width u32, height u32) Result<own pixels.Surface, String> {
+        const held = replace self.screen with .None
+        match $held {
+            Some(found): {
+                if found.Width() == width && found.Height() == height return .Ok(found)
             }
-            self.screen = fresh
+            None: {}
         }
-        self.screen.Load(frame.Pixels, frame.Stride) else error {
+        const fresh = pixels.NewSurface(width, height) else error {
             return .Err(pixels.Describe(error))
         }
-        const made = self.encoder.Encode(self.screen) else reason {
+        .Ok(fresh)
+    }
+
+    fn tiled(&self, frame StreamFrame) Result<Option<own StreamOut>, String> {
+        const taken = self.takeScreen(frame.Width, frame.Height) else reason {
             return .Err(reason)
         }
+        var screen = taken
+        screen.Load(frame.Pixels, frame.Stride) else error {
+            return .Err(pixels.Describe(error))
+        }
+        const made = self.encoder.Encode(screen) else reason {
+            return .Err(reason)
+        }
+        self.screen = .Some($screen)
         if lengthOf(made.Message) == 0 {
             self.Refund()
             return .Ok(.None)
@@ -618,6 +632,6 @@ fn NewStreamSender(
         codedWidth = 0
         codedHeight = 0
         first = true
-        screen = blank
+        screen = .Some($blank)
     })
 }

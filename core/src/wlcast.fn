@@ -310,7 +310,10 @@ struct WaylandCast implements StreamSink {
         const height = u32Of(u64From(self.bufferHeight))
         const stride = u64From(self.bufferWidth * 4)
         const shm = self.shm
-        self.target.ensure(&self.link, shm, format, width, height, stride) else reason {
+        var target = replace self.target with noShm()
+        const ensured = target.ensure(&self.link, shm, format, width, height, stride)
+        self.target = target
+        ensured else reason {
             return .Err(reason)
         }
         self.ready = false
@@ -495,7 +498,8 @@ struct WaylandCast implements StreamSink {
 
     // Lets the buffer and the connection go.
     fn Close(&self) void {
-        self.target.release(&self.link)
+        var target = replace self.target with noShm()
+        target.release(&self.link)
         self.link.close()
     }
 }

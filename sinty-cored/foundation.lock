@@ -18,7 +18,7 @@ package pixels 0.1.2 sha256:b286c9dca93ebf15ab8a9b2d83750b9096a4d03f965a6448ab6d
 package protobuf 0.1.0 sha256:4b4a162bc32e34897ff76d2940d583980aee2b2251aa0bf59d207d1d309314db registry foundation
 package reals 0.1.5 sha256:d3367b4b3f477dd2f021b2acf5dca46ae6a6b8dfa79ae07d300cbed926de5551 registry foundation
 package rtp 0.1.1 sha256:e9c14701f041311469df1e9474d5ea5b0a100d9faf11a65d529795fb7b44651f registry foundation
-package sinty.core 1.0.0 sha256:7977ff839a3efe34deacab2dabc9c0c32d0e7a2f132c86be064ef7ee462ac0f3 path ../core
+package sinty.core 1.0.0 sha256:2bf2d4861790fb6fa506d42dbdcd9315c138d5e0fa4700b02527d8cb3df75fc6 path ../core
 package sintysystem 0.3.0 sha256:c5223f8e0470fae5f52fd1cf6272eaec79cb4f8937881d80deb1ee447457ec4e registry foundation
 package srtp 0.1.0 sha256:efb3e83309d95ef3b54c5e03b8e6bd95e48b6e725c0fe9b3e8f095648dbc993b registry foundation
 package stun 0.1.0 sha256:8a42d71352325543f931ffb330a6af7804eb3980e01b9c6384fdc25e24d176a3 registry foundation

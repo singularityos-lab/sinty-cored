@@ -216,7 +216,8 @@ methods edges {
     // what local programs ask of them.
     fn dragsDone(&self) void {
         var asked = self.share.TakeRequests()
-        self.provide(&asked, self.dragOwner, true)
+        const owner = text.Copy(self.dragOwner)
+        self.provide(&asked, owner, true)
         match self.share.TakeDragOutcome() {
             Some(dropped): {
                 self.share.CloseDrag()
@@ -249,7 +250,8 @@ methods edges {
         self.lookupStage = 0
         var done = read
         var items = replace done.Items with core.NoClipItems()
-        var device = match self.take(self.lookupFor) {
+        const wanted = text.Copy(self.lookupFor)
+        var device = match self.take(wanted) {
             Some(found): found
             None: {
                 self.share.CloseDragOffer()
@@ -303,11 +305,13 @@ methods edges {
             Some(found): self.offer($found)
             None: {}
         }
-        self.provide(&asked, self.boardOwner, false)
+        const owner = text.Copy(self.boardOwner)
+        self.provide(&asked, owner, false)
         if !changed return
         self.clipGen += 1
         if self.active == "" return
-        var device = match self.take(self.active) {
+        const wanted = text.Copy(self.active)
+        var device = match self.take(wanted) {
             Some(found): found
             None: {
                 return
@@ -320,7 +324,8 @@ methods edges {
     fn offer(&self, $read own core.ClipboardRead) void {
         var done = read
         if done.Failure != "" return
-        var device = match self.take(self.readFor) {
+        const wanted = text.Copy(self.readFor)
+        var device = match self.take(wanted) {
             Some(found): found
             None: {
                 return

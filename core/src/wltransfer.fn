@@ -377,6 +377,14 @@ fn pushWriter(&writer clipWriter) bool {
     true
 }
 
+// Makes a transfer that moves nothing. It stands in for one at work.
+fn idleTransfer() own wlTransfer {
+    const idle = newTransfer() else {
+        panic("out of memory")
+    }
+    idle
+}
+
 fn newTransfer() Result<own wlTransfer, String> {
     const gathered = bytes.NewBuilder(1) else {
         return .Err("out of memory")

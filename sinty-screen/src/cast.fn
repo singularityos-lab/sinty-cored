@@ -767,7 +767,8 @@ methods screen {
     fn attempt(&self, &shown surface, peer core.Peer) Result<own core.WireReader, String> {
         var reader = core.NewWireReader()
         self.deadline = nowMilliseconds() + 5000
-        const descriptor = self.dial(&shown, self.fixed) else reason {
+        const fixed = text.Copy(self.fixed)
+        const descriptor = self.dial(&shown, fixed) else reason {
             self.deadline = 0
             return .Err(reason)
         }

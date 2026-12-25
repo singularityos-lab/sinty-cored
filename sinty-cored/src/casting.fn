@@ -147,7 +147,10 @@ struct castLink {
     // Writes what the channel takes now; false once it failed.
     fn Flush(&self, poller linux.Poller) bool {
         while byteCount(self.outgoing) > 0 {
-            const wrote = self.tls.Write(self.outgoing) else reason {
+            const outgoing = replace self.outgoing with core.TextBytes("")
+            const attempt = self.tls.Write(outgoing)
+            self.outgoing = outgoing
+            const wrote = attempt else reason {
                 note("cast: " + reason)
                 return false
             }

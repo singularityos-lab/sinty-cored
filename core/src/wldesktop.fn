@@ -216,7 +216,9 @@ struct WaylandDesktop implements StreamSink {
         const width = self.width
         const height = self.height
         const stride = self.stride
-        const made = self.target.ensure(&self.link, shm, format, width, height, stride)
+        var target = replace self.target with noShm()
+        const made = target.ensure(&self.link, shm, format, width, height, stride)
+        self.target = target
         match made {
             Ok: {}
             Err(reason): {
@@ -465,7 +467,8 @@ struct WaylandDesktop implements StreamSink {
 
     // Lets the buffer and the connection go.
     fn Close(&self) void {
-        self.target.release(&self.link)
+        var target = replace self.target with noShm()
+        target.release(&self.link)
         self.link.close()
     }
 }

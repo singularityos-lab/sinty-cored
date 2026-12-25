@@ -96,10 +96,17 @@ struct WaylandClipboard {
         found
     }
 
+    // Lets the transfer work on the connection, which it does not hold.
+    fn withTransfer(&self, work fn(&wlTransfer, &wlLink) void) void {
+        var transfer = replace self.transfer with idleTransfer()
+        work(&transfer, &self.link)
+        self.transfer = transfer
+    }
+
     fn dropOffer(&self, offer u32) void {
         if offer == 0 return
         if self.transfer.ReadsFrom(offer) {
-            self.transfer.Abort(&self.link)
+            self.withTransfer(fn(&transfer wlTransfer, &link wlLink) void { transfer.Abort(&link) })
         }
         self.link.sendEmpty(offer, 1)
         var count = self.offers.Len()
@@ -175,7 +182,7 @@ struct WaylandClipboard {
         if opcode != 0 return
         const mime = args.Text()
         const descriptor = self.link.connection.TakeDescriptor()
-        self.transfer.Serve(&self.link, mime, descriptor)
+        self.withTransfer(fn(&transfer wlTransfer, &link wlLink) void capture(mime, descriptor) { transfer.Serve(&link, mime, descriptor) })
     }
 
     // Takes the pastes that wait for an answer.
@@ -185,7 +192,7 @@ struct WaylandClipboard {
 
     // Hands over the data a request asked for.
     fn Answer(&self, token u64, data bytes.Bytes) void {
-        self.transfer.Answer(&self.link, token, data)
+        self.withTransfer(fn(&transfer wlTransfer, &link wlLink) void capture(token, data) { transfer.Answer(&link, token, data) })
     }
 
     // Starts reading the selection; a read already running goes on.
@@ -195,7 +202,7 @@ struct WaylandClipboard {
 
     fn startWith(&self, wants ClipWants) void {
         const offer = self.current
-        self.transfer.Start(&self.link, offer, 0, wants)
+        self.withTransfer(fn(&transfer wlTransfer, &link wlLink) void capture(offer, wants) { transfer.Start(&link, offer, 0, wants) })
     }
 
     // Tells whether a read is running.
@@ -211,7 +218,7 @@ struct WaylandClipboard {
 
     // Gives up on a type that did not arrive in time, as an empty one.
     fn Expire(&self, now u64) void {
-        self.transfer.Expire(&self.link, now)
+        self.withTransfer(fn(&transfer wlTransfer, &link wlLink) void capture(now) { transfer.Expire(&link, now) })
     }
 
     // Returns how the last read went, once it ended.
@@ -230,13 +237,14 @@ struct WaylandClipboard {
             }
             if ready.TimedOut break
             if ready.Token != 1 {
-                discard self.transfer.Ready(&self.link, ready.Token)
+                const token = ready.Token
+                self.withTransfer(fn(&transfer wlTransfer, &link wlLink) void capture(token) { discard transfer.Ready(&link, token) })
                 continue
             }
             match self.link.read() {
                 Ok(events): self.handleAll($events)
                 Err(reason): {
-                    self.transfer.Abort(&self.link)
+                    self.withTransfer(fn(&transfer wlTransfer, &link wlLink) void { transfer.Abort(&link) })
                     return .Err(reason)
                 }
             }
@@ -283,7 +291,7 @@ struct WaylandClipboard {
 
     // Ends the connection and every transfer still running.
     fn Close(&self) void {
-        self.transfer.Close(&self.link)
+        self.withTransfer(fn(&transfer wlTransfer, &link wlLink) void { transfer.Close(&link) })
         self.link.close()
     }
 }
